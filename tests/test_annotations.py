@@ -1,0 +1,391 @@
+from __future__ import annotations
+
+import hashlib
+import os
+from pathlib import Path
+from types import SimpleNamespace
+
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+
+import pytest
+from PySide6.QtCore import QEvent, QEventLoop, QPointF, QTimer, Qt
+from PySide6.QtGui import QColor, QImage, QMouseEvent, QPixmap
+from PySide6.QtWidgets import QApplication
+
+from reference_hub.database import LibraryDatabase
+from reference_hub.services.pdf_service import PageTextGeometry, PdfDocument, PdfWord, engine_available
+import reference_hub.services.pdf_service as pdf_service
+from reference_hub.ui.annotation_view import AnnotationPageLabel
+import reference_hub.ui.main_window as main_window
+
+
+@pytest.fixture(scope="session")
+def annotation_qapp():
+    application = QApplication.instance() or QApplication([])
+    yield application
+    application.quit()
+
+
+def make_pdf(path: Path) -> Path:
+    """Write a small valid three-page PDF with portrait and landscape pages."""
+    pages = [
+        (300, 400, b"BT /F1 18 Tf 40 330 Td (State-space representation for control design) Tj ET"),
+        (500, 300, b"BT /F1 18 Tf 40 230 Td (Landscape diagram and transfer function) Tj ET"),
+        (300, 400, b"BT /F1 16 Tf 40 320 Td (Page three engineering notes) Tj ET"),
+    ]
+    objects: list[bytes] = [b"<< /Type /Catalog /Pages 2 0 R >>", b"", b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>"]
+    page_ids = []
+    for index, (width, height, content) in enumerate(pages):
+        page_id = 4 + index * 2
+        stream_id = page_id + 1
+        page_ids.append(page_id)
+        objects.append(
+            (
+                f"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {width} {height}] "
+                f"/Resources << /Font << /F1 3 0 R >> >> /Contents {stream_id} 0 R >>"
+            ).encode("ascii")
+        )
+        objects.append(
+            f"<< /Length {len(content)} >>\nstream\n".encode("ascii")
+            + content
+            + b"\nendstream"
+        )
+    kids = " ".join(f"{page_id} 0 R" for page_id in page_ids)
+    objects[1] = f"<< /Type /Pages /Kids [{kids}] /Count {len(pages)} >>".encode("ascii")
+    data = bytearray(b"%PDF-1.4\n%\xe2\xe3\xcf\xd3\n")
+    offsets = [0]
+    for index, body in enumerate(objects, start=1):
+        offsets.append(len(data))
+        data.extend(f"{index} 0 obj\n".encode("ascii"))
+        data.extend(body)
+        data.extend(b"\nendobj\n")
+    xref_offset = len(data)
+    data.extend(f"xref\n0 {len(objects) + 1}\n".encode("ascii"))
+    data.extend(b"0000000000 65535 f \n")
+    for offset in offsets[1:]:
+        data.extend(f"{offset:010d} 00000 n \n".encode("ascii"))
+    data.extend(
+        f"trailer\n<< /Size {len(objects) + 1} /Root 1 0 R >>\nstartxref\n{xref_offset}\n%%EOF\n".encode("ascii")
+    )
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(data)
+    return path
+
+
+def send_drag(widget: AnnotationPageLabel, start: QPointF, end: QPointF, app: QApplication) -> None:
+    def send(event_type, local, button, buttons) -> None:
+        global_pos = QPointF(widget.mapToGlobal(local.toPoint()))
+        event = QMouseEvent(
+            event_type,
+            local,
+            global_pos,
+            button,
+            buttons,
+            Qt.KeyboardModifier.NoModifier,
+        )
+        QApplication.sendEvent(widget, event)
+
+    send(QEvent.Type.MouseButtonPress, start, Qt.MouseButton.LeftButton, Qt.MouseButton.LeftButton)
+    send(QEvent.Type.MouseMove, end, Qt.MouseButton.NoButton, Qt.MouseButton.LeftButton)
+    send(QEvent.Type.MouseButtonRelease, end, Qt.MouseButton.LeftButton, Qt.MouseButton.NoButton)
+    app.processEvents()
+
+
+def wait_for_render(window: main_window.MainWindow, app: QApplication, expected_page: int) -> None:
+    loop = QEventLoop()
+    poll = QTimer()
+    timeout = QTimer()
+    done = {"value": False}
+
+    def check() -> None:
+        label = window._reader_image
+        pixmap = label.pixmap() if label else None
+        if (
+            not window._render_job_active
+            and window.active_page == expected_page
+            and pixmap is not None
+            and not pixmap.isNull()
+            and label.has_page_geometry
+        ):
+            done["value"] = True
+            loop.quit()
+
+    poll.timeout.connect(check)
+    poll.start(10)
+    timeout.setSingleShot(True)
+    timeout.timeout.connect(loop.quit)
+    timeout.start(8_000)
+    loop.exec()
+    poll.stop()
+    timeout.stop()
+    app.processEvents()
+    assert done["value"], f"page {expected_page} was not rendered with geometry"
+
+
+def test_poppler_page_geometry_and_image_rendering_for_real_local_pdf(tmp_path: Path) -> None:
+    if not engine_available():
+        pytest.skip("PDF rendering needs PyMuPDF or Poppler")
+    source = make_pdf(tmp_path / "Engineering books" / "Flight : Theory – sample.pdf")
+    original_digest = hashlib.sha256(source.read_bytes()).hexdigest()
+    document = PdfDocument(source)
+    try:
+        assert document.page_count == 3
+        first = document.text_geometry(1)
+        landscape = document.text_geometry(2)
+        assert (first.width, first.height) == (300.0, 400.0)
+        assert landscape.width > landscape.height
+        assert "State-space" in " ".join(word.text for word in first.words)
+        image_100 = document.render(1, 100)
+        image_150 = document.render(1, 150)
+        assert not image_100.isNull() and not image_150.isNull()
+        assert image_150.width() > image_100.width()
+        assert document.text_geometry(3).words
+    finally:
+        document.close()
+    assert hashlib.sha256(source.read_bytes()).hexdigest() == original_digest
+
+
+def test_poppler_text_geometry_ignores_invalid_xml_control_characters(tmp_path: Path, monkeypatch) -> None:
+    source = tmp_path / "control character.pdf"
+    source.write_bytes(b"%PDF-1.4\n%%EOF\n")
+    monkeypatch.setattr(pdf_service, "fitz", None)
+    monkeypatch.setattr(pdf_service.shutil, "which", lambda name: f"/usr/bin/{name}")
+    outputs = iter(
+        (
+            type("Result", (), {"returncode": 0, "stdout": "Pages: 1\n"})(),
+            type(
+                "Result",
+                (),
+                {
+                    "returncode": 0,
+                    "stdout": (
+                        '<doc><page width="300" height="400">'
+                        '<word xMin="10" yMin="20" xMax="40" yMax="30">Bad\x03Text</word>'
+                        '<word xMin="45" yMin="20" xMax="60" yMax="30">valid</word>'
+                        '</page></doc>'
+                    ),
+                },
+            )(),
+        )
+    )
+    monkeypatch.setattr(pdf_service.subprocess, "run", lambda *args, **kwargs: next(outputs))
+
+    document = PdfDocument(source)
+    geometry = document.text_geometry(1)
+
+    assert [word.text for word in geometry.words] == ["BadText", "valid"]
+    assert (geometry.width, geometry.height) == (300.0, 400.0)
+    document.close()
+
+
+def test_page_widget_selects_word_boxes_and_maps_annotations_at_zoom(annotation_qapp) -> None:
+    label = AnnotationPageLabel()
+    image = QImage(600, 800, QImage.Format.Format_RGB32)
+    image.fill(QColor("white"))
+    label.setPixmap(QPixmap.fromImage(image))
+    label.setFixedSize(image.size())
+    label.set_page_geometry(
+        PageTextGeometry(
+            300,
+            400,
+            (
+                PdfWord("State-space", 50, 100, 105, 120),
+                PdfWord("representation", 110, 100, 185, 120),
+                PdfWord("unselected", 50, 145, 130, 165),
+            ),
+        )
+    )
+    label.show()
+    annotation_qapp.processEvents()
+    selections: list[tuple[str, object]] = []
+    label.textSelected.connect(lambda text, rects: selections.append((text, rects)))
+    send_drag(label, QPointF(98, 195), QPointF(375, 250), annotation_qapp)
+    assert selections
+    text, rects = selections[-1]
+    assert text == "State-space representation"
+    assert len(rects) == 1
+    assert rects[0][0] == 50 and rects[0][2] == 185
+
+    mapped_100 = label._page_rect_to_widget(rects[0])
+    assert mapped_100.x() == pytest.approx(100)
+    enlarged = QImage(900, 1200, QImage.Format.Format_RGB32)
+    enlarged.fill(QColor("white"))
+    label.setPixmap(QPixmap.fromImage(enlarged))
+    label.setFixedSize(enlarged.size())
+    mapped_150 = label._page_rect_to_widget(rects[0])
+    assert mapped_150.x() == pytest.approx(150)
+    assert mapped_150.width() == pytest.approx(405)
+    label.close()
+
+
+def test_highlight_and_underline_are_painted_over_the_page_image(annotation_qapp) -> None:
+    label = AnnotationPageLabel()
+    image = QImage(600, 800, QImage.Format.Format_RGB32)
+    image.fill(QColor("white"))
+    label.setPixmap(QPixmap.fromImage(image))
+    label.setFixedSize(image.size())
+    label.set_page_geometry(PageTextGeometry(300, 400, ()))
+    label.set_annotations(
+        [
+            SimpleNamespace(
+                id=1,
+                kind="highlight",
+                positions=[(50, 100, 105, 120)],
+                color="yellow",
+            ),
+            SimpleNamespace(
+                id=2,
+                kind="underline",
+                positions=[(50, 145, 105, 165)],
+                color="blue",
+            ),
+        ]
+    )
+    label.show()
+    annotation_qapp.processEvents()
+    rendered = QImage(600, 800, QImage.Format.Format_RGB32)
+    rendered.fill(QColor("white"))
+    label.render(rendered)
+    highlight_pixel = rendered.pixelColor(155, 220)
+    assert highlight_pixel.red() == 255 and highlight_pixel.green() < 255
+    # The underline is drawn at the bottom of its PDF-point rectangle.
+    underline_pixel = rendered.pixelColor(155, 329)
+    assert underline_pixel.blue() > underline_pixel.red()
+    assert rendered.pixelColor(500, 500) == QColor("white")
+    label.close()
+
+
+def test_reader_annotation_workflow_persists_and_keeps_progress(tmp_path: Path, monkeypatch, annotation_qapp) -> None:
+    source = make_pdf(tmp_path / "books with spaces" / "Control Systems (revision).pdf")
+    source_digest = hashlib.sha256(source.read_bytes()).hexdigest()
+    database_path = tmp_path / "library.sqlite3"
+    database = LibraryDatabase(database_path)
+    category_id = database.categories()[0]["id"]
+    reference_id = database.add_reference("Control Systems", source, category_id)
+    monkeypatch.setattr(main_window, "LibraryDatabase", lambda: LibraryDatabase(database_path))
+
+    window = main_window.MainWindow()
+    window.show()
+    window._open_reference(reference_id)
+    wait_for_render(window, annotation_qapp, 1)
+    label = window._reader_image
+    geometry = window.active_document.text_geometry(1)
+    image = label.pixmap()
+    scale_x = image.width() / geometry.width
+    scale_y = image.height() / geometry.height
+    selected_words = geometry.words[:2]
+    start = QPointF(selected_words[0].x0 * scale_x, selected_words[0].y0 * scale_y)
+    end = QPointF(selected_words[1].x1 * scale_x, selected_words[1].y1 * scale_y)
+    send_drag(label, QPointF(start.x() - 2, start.y() - 2), QPointF(end.x() + 2, end.y() + 2), annotation_qapp)
+    assert window._selected_text == "State-space representation"
+
+    window._save_highlight("yellow")
+    saved = window.database.list_annotations(reference_id)
+    assert len(saved) == 1 and saved[0].kind == "highlight"
+    window._change_annotation_color(saved[0], "green")
+    assert window.database.list_annotations(reference_id)[0].color == "green"
+    window._delete_annotation(window.database.list_annotations(reference_id)[0])
+    assert window.database.list_annotations(reference_id) == []
+
+    # The note form is kept in the existing Qt UI; stub only its dialog response.
+    monkeypatch.setattr(
+        main_window.QInputDialog,
+        "getMultiLineText",
+        lambda *args, **kwargs: ("Review controllability before the exam.", True),
+    )
+    # Re-select to exercise the text-attached note path.
+    send_drag(label, QPointF(start.x() - 2, start.y() - 2), QPointF(end.x() + 2, end.y() + 2), annotation_qapp)
+    window._add_text_note()
+    note = window.database.list_annotations(reference_id)[0]
+    assert note.kind == "text_note" and note.selected_text == "State-space representation"
+    window._edit_annotation(note)
+    assert window.database.list_annotations(reference_id)[0].content == "Review controllability before the exam."
+
+    send_drag(label, QPointF(start.x() - 2, start.y() - 2), QPointF(end.x() + 2, end.y() + 2), annotation_qapp)
+    window._save_underline()
+    underline = next(item for item in window.database.list_annotations(reference_id) if item.kind == "underline")
+    window._delete_annotation(underline)
+    assert all(item.kind != "underline" for item in window.database.list_annotations(reference_id))
+    send_drag(label, QPointF(start.x() - 2, start.y() - 2), QPointF(end.x() + 2, end.y() + 2), annotation_qapp)
+    window._save_underline()
+    send_drag(label, QPointF(start.x() - 2, start.y() - 2), QPointF(end.x() + 2, end.y() + 2), annotation_qapp)
+    window._save_highlight("blue")
+    window._set_page(2)
+    wait_for_render(window, annotation_qapp, 2)
+    window._add_page_note()
+    window._begin_area_note()
+    assert window._pending_area_note and window._reader_image._selection_mode == "area"
+    send_drag(window._reader_image, QPointF(60, 90), QPointF(320, 260), annotation_qapp)
+    assert window._reader_image._selection_mode == "text"
+    page_two_items = window.database.list_annotations(reference_id, 2)
+    assert {item.kind for item in page_two_items} == {"page_note", "area_note"}
+    area_note = next(item for item in page_two_items if item.kind == "area_note")
+    x0, y0, x1, y1 = area_note.positions[0]
+    assert 0 <= x0 < x1 <= 500 and 0 <= y0 < y1 <= 300
+
+    window.page_input.setValue(3)
+    window._jump_to_page()
+    wait_for_render(window, annotation_qapp, 3)
+    assert window.database.get_reference(reference_id).last_page == 3
+    assert window._reader_image.pixmap().width() > 0
+    window._annotations_toggle.click()
+    annotation_qapp.processEvents()
+    assert window._annotations_panel.isVisible()
+    assert window.active_page == 3 and window.zoom_percent == 100
+    window._set_page(1)
+    wait_for_render(window, annotation_qapp, 1)
+    assert {item.kind for item in window._reader_image._annotations} == {
+        "highlight", "text_note", "underline"
+    }
+    window._set_zoom(125)
+    wait_for_render(window, annotation_qapp, 1)
+    assert {item.kind for item in window._reader_image._annotations} == {
+        "highlight", "text_note", "underline"
+    }
+    assert window.zoom_percent == 125 and window.active_page == 1
+    window._set_page(2)
+    wait_for_render(window, annotation_qapp, 2)
+    page_note = next(item for item in window._reader_image._annotations if item.kind == "page_note")
+    captured: list[str] = []
+    monkeypatch.setattr(main_window.QMessageBox, "information", lambda *args: captured.append(str(args[1:])))
+    marker = window._reader_image._marker_position(page_note)
+    send_drag(window._reader_image, marker, marker + QPointF(4, 4), annotation_qapp)
+    assert captured and "Review controllability" in captured[0]
+    window.close()
+    window._render_pool.waitForDone(8_000)
+    assert LibraryDatabase(database_path).get_reference(reference_id).last_page == 2
+    reopened = LibraryDatabase(database_path)
+    assert len(reopened.list_annotations(reference_id)) == 5
+    assert hashlib.sha256(source.read_bytes()).hexdigest() == source_digest
+
+    # Reopening the application restores saved notes and isolates another reference.
+    second_source = make_pdf(tmp_path / "other.pdf")
+    second_id = reopened.add_reference("Other PDF", second_source, category_id)
+    second_window = main_window.MainWindow()
+    second_window.show()
+    second_window._open_reference(reference_id)
+    wait_for_render(second_window, annotation_qapp, 2)
+    assert len(second_window.database.list_annotations(reference_id)) == 5
+    second_window._open_reference(second_id)
+    wait_for_render(second_window, annotation_qapp, 1)
+    assert second_window.database.list_annotations(second_id) == []
+    second_window._open_reference(reference_id)
+    wait_for_render(second_window, annotation_qapp, 2)
+    persisted_note = next(
+        item for item in second_window.database.list_annotations(reference_id) if item.kind == "text_note"
+    )
+    second_window._annotations_toggle.click()
+    annotation_qapp.processEvents()
+    note_row = next(
+        button
+        for button in second_window._annotations_panel.findChildren(main_window.QPushButton)
+        if button.text().startswith("Text note  ·  p. 1")
+    )
+    note_row.click()
+    wait_for_render(second_window, annotation_qapp, 1)
+    assert second_window.active_page == persisted_note.page_number
+    second_window._delete_annotation(persisted_note)
+    assert len(second_window.database.list_annotations(reference_id)) == 4
+    second_window.close()
+    second_window._render_pool.waitForDone(8_000)
+    assert len(LibraryDatabase(database_path).list_annotations(reference_id)) == 4

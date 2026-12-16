@@ -1,0 +1,347 @@
+from __future__ import annotations
+
+import hashlib
+import os
+from pathlib import Path
+
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+
+import pytest
+from PySide6.QtCore import QEvent, QPoint, QPointF, QTimer, Qt
+from PySide6.QtGui import QColor, QImage, QKeyEvent, QMouseEvent, QWheelEvent
+from PySide6.QtWidgets import QApplication, QInputDialog, QLineEdit
+
+from reference_hub.database import LibraryDatabase
+from reference_hub.services.pdf_service import PageTextGeometry, PdfWord
+import reference_hub.ui.main_window as main_window
+
+
+@pytest.fixture(scope="session")
+def qapp():
+    application = QApplication.instance() or QApplication([])
+    yield application
+    application.quit()
+
+
+class SmallFakeDocument:
+    page_count = 3
+
+    def render(self, page: int, zoom: int) -> QImage:
+        image = QImage(200 * zoom // 100, 300 * zoom // 100, QImage.Format.Format_RGB32)
+        image.fill(QColor(248 - page * 4, 250, 255))
+        return image
+
+    def text_geometry(self, page: int) -> PageTextGeometry:
+        return PageTextGeometry(
+            200,
+            300,
+            (PdfWord("State-space", 20, 40, 86, 58), PdfWord("model", 91, 40, 132, 58)),
+        )
+
+    def close(self) -> None:
+        pass
+
+
+class TallFakeDocument(SmallFakeDocument):
+    def render(self, page: int, zoom: int) -> QImage:
+        image = QImage(800 * zoom // 100, 1200 * zoom // 100, QImage.Format.Format_RGB32)
+        image.fill(QColor(246, 248, 252))
+        return image
+
+    def text_geometry(self, page: int) -> PageTextGeometry:
+        return PageTextGeometry(800, 1200, ())
+
+
+def wait_for_render(window, app: QApplication, page: int, timeout_ms: int = 5000) -> None:
+    from PySide6.QtCore import QEventLoop
+
+    loop = QEventLoop()
+    poll = QTimer()
+    timeout = QTimer()
+    done = {"value": False}
+
+    def check() -> None:
+        label = window._reader_image
+        pixmap = label.pixmap() if label else None
+        if (
+            not window._render_job_active
+            and window.active_page == page
+            and pixmap is not None
+            and not pixmap.isNull()
+        ):
+            done["value"] = True
+            loop.quit()
+
+    poll.timeout.connect(check)
+    poll.start(10)
+    timeout.setSingleShot(True)
+    timeout.timeout.connect(loop.quit)
+    timeout.start(timeout_ms)
+    loop.exec()
+    poll.stop()
+    timeout.stop()
+    app.processEvents()
+    assert done["value"], f"page {page} did not render"
+
+
+def make_reader(tmp_path: Path, monkeypatch, app: QApplication, document=None):
+    source = tmp_path / "Engineering notes (UX sample).pdf"
+    source.write_bytes(b"%PDF-1.4\nsource stays unchanged\n%%EOF\n")
+    source_hash = hashlib.sha256(source.read_bytes()).hexdigest()
+    db_path = tmp_path / "reader-ux.sqlite3"
+    db = LibraryDatabase(db_path)
+    ref_id = db.add_reference("Reader UX sample", source, db.categories()[0]["id"])
+    monkeypatch.setattr(main_window, "LibraryDatabase", lambda: LibraryDatabase(db_path))
+    window = main_window.MainWindow()
+    window.show()
+    window.active_reference = window.database.get_reference(ref_id)
+    window.active_document = document or SmallFakeDocument()
+    window.page_total = window.active_document.page_count
+    window.active_page = 1
+    window.current_page = "reader"
+    window._show_page()
+    wait_for_render(window, app, 1)
+    return window, source, source_hash, ref_id, db_path
+
+
+def send_mouse(widget, event_type, position: QPointF, button, buttons) -> None:
+    global_pos = QPointF(widget.mapToGlobal(position.toPoint()))
+    event = QMouseEvent(
+        event_type,
+        position,
+        global_pos,
+        button,
+        buttons,
+        Qt.KeyboardModifier.NoModifier,
+    )
+    QApplication.sendEvent(widget, event)
+
+
+def drag(widget, start: QPointF, end: QPointF, app: QApplication) -> None:
+    send_mouse(widget, QEvent.Type.MouseButtonPress, start, Qt.MouseButton.LeftButton, Qt.MouseButton.LeftButton)
+    send_mouse(widget, QEvent.Type.MouseMove, end, Qt.MouseButton.NoButton, Qt.MouseButton.LeftButton)
+    send_mouse(widget, QEvent.Type.MouseButtonRelease, end, Qt.MouseButton.LeftButton, Qt.MouseButton.NoButton)
+    app.processEvents()
+
+
+def click(widget, point: QPointF, app: QApplication) -> None:
+    send_mouse(widget, QEvent.Type.MouseButtonPress, point, Qt.MouseButton.LeftButton, Qt.MouseButton.LeftButton)
+    send_mouse(widget, QEvent.Type.MouseButtonRelease, point, Qt.MouseButton.LeftButton, Qt.MouseButton.NoButton)
+    app.processEvents()
+
+
+def send_key(widget, key: Qt.Key, modifiers: Qt.KeyboardModifier, app: QApplication) -> None:
+    QApplication.sendEvent(
+        widget,
+        QKeyEvent(QEvent.Type.KeyPress, key, modifiers, "", False, 1),
+    )
+    QApplication.sendEvent(
+        widget,
+        QKeyEvent(QEvent.Type.KeyRelease, key, modifiers, "", False, 1),
+    )
+    app.processEvents()
+
+
+def test_fixed_annotation_tools_pen_pin_eraser_undo_and_redo(
+    tmp_path: Path, monkeypatch, qapp
+) -> None:
+    window, source, source_hash, ref_id, db_path = make_reader(tmp_path, monkeypatch, qapp)
+    label = window._reader_image
+    label.set_page_geometry(window.active_document.text_geometry(1))
+
+    assert window._annotation_tool_bar.isVisible()
+    assert set(window._annotation_tool_buttons) == {"select", "highlight", "pen", "eraser", "pin"}
+    window._annotation_tool_buttons["select"].click()
+    assert window._annotation_tool == "select"
+
+    window._set_annotation_color("green")
+    window._annotation_tool_buttons["highlight"].click()
+    drag(label, QPointF(18, 37), QPointF(140, 62), qapp)
+    highlights = [item for item in window.database.list_annotations(ref_id) if item.kind == "highlight"]
+    assert len(highlights) == 1 and highlights[0].color == "green"
+    send_key(window, Qt.Key.Key_Z, Qt.KeyboardModifier.ControlModifier, qapp)
+    assert all(item.kind != "highlight" for item in window.database.list_annotations(ref_id))
+    send_key(
+        window,
+        Qt.Key.Key_Z,
+        Qt.KeyboardModifier.ControlModifier | Qt.KeyboardModifier.ShiftModifier,
+        qapp,
+    )
+    assert any(item.kind == "highlight" for item in window.database.list_annotations(ref_id))
+    restored_highlight = next(
+        item for item in window.database.list_annotations(ref_id) if item.kind == "highlight"
+    )
+    window._change_annotation_color(restored_highlight, "blue")
+    window._undo_annotation()
+    assert all(item.kind != "highlight" for item in window.database.list_annotations(ref_id))
+    window._redo_annotation()
+    assert next(item for item in window.database.list_annotations(ref_id) if item.kind == "highlight").color == "blue"
+
+    window._annotation_tool_buttons["pen"].click()
+    drag(label, QPointF(25, 125), QPointF(95, 185), qapp)
+    pen = next(item for item in window.database.list_annotations(ref_id) if item.kind == "pen")
+    assert len(pen.stroke_points) >= 2 and pen.color == "green"
+    window._undo_annotation()
+    assert all(item.kind != "pen" for item in window.database.list_annotations(ref_id))
+    window._redo_annotation()
+    assert any(item.kind == "pen" for item in window.database.list_annotations(ref_id))
+
+    monkeypatch.setattr(QInputDialog, "getMultiLineText", lambda *args, **kwargs: ("Inspect this point.", True))
+    window._annotation_tool_buttons["pin"].click()
+    click(label, QPointF(155, 245), qapp)
+    pin = next(item for item in window.database.list_annotations(ref_id) if item.kind == "pin_note")
+    assert pin.content == "Inspect this point." and len(pin.positions) == 1
+    window._undo_annotation()
+    assert all(item.kind != "pin_note" for item in window.database.list_annotations(ref_id))
+    window._redo_annotation()
+    assert any(item.kind == "pin_note" for item in window.database.list_annotations(ref_id))
+
+    window._set_zoom(150)
+    wait_for_render(window, qapp, 1)
+    scaled_point = window._reader_image._page_point_to_widget(pen.stroke_points[-1])
+    assert scaled_point.x() == pytest.approx(pen.stroke_points[-1][0] * 1.5)
+    assert scaled_point.y() == pytest.approx(pen.stroke_points[-1][1] * 1.5)
+    window._set_zoom(100)
+    wait_for_render(window, qapp, 1)
+
+    window._annotation_tool_buttons["eraser"].click()
+    drag(label, QPointF(24, 124), QPointF(96, 186), qapp)
+    assert all(item.kind != "pen" for item in window.database.list_annotations(ref_id))
+    assert any(item.kind == "highlight" for item in window.database.list_annotations(ref_id))
+    assert any(item.kind == "pin_note" for item in window.database.list_annotations(ref_id))
+    window._undo_annotation()
+    assert any(item.kind == "pen" for item in window.database.list_annotations(ref_id))
+    window._redo_annotation()
+    assert all(item.kind != "pen" for item in window.database.list_annotations(ref_id))
+
+    window._annotation_tool_buttons["select"].click()
+    assert label._active_tool == "select" and window._annotation_tool_buttons["select"].isChecked()
+    window.close()
+    window._render_pool.waitForDone(5000)
+    assert hashlib.sha256(source.read_bytes()).hexdigest() == source_hash
+    reopened = LibraryDatabase(db_path)
+    assert reopened.get_reference(ref_id).last_page == 1
+    assert {item.kind for item in reopened.list_annotations(ref_id)} == {"highlight", "pin_note"}
+
+
+def test_zoom_wheel_reset_anchor_and_page_shortcuts_skip_text_inputs(
+    tmp_path: Path, monkeypatch, qapp
+) -> None:
+    window, _, _, ref_id, _ = make_reader(tmp_path, monkeypatch, qapp, TallFakeDocument())
+    window._set_page(2)
+    wait_for_render(window, qapp, 2)
+    assert window.active_page == 2
+    label = window._reader_image
+
+    wheel = QWheelEvent(
+        QPointF(80, 90),
+        QPointF(label.mapToGlobal(QPoint(80, 90))),
+        QPoint(0, 0),
+        QPoint(0, 120),
+        Qt.MouseButton.NoButton,
+        Qt.KeyboardModifier.ControlModifier,
+        Qt.ScrollPhase.NoScrollPhase,
+        False,
+    )
+    QApplication.sendEvent(label, wheel)
+    qapp.processEvents()
+    wait_for_render(window, qapp, 2)
+    assert window.zoom_percent == 110 and window.active_page == 2
+
+    # Preserve the page point at the viewport center as the raster is rescaled.
+    area = window._reader_area
+    area.verticalScrollBar().setValue(min(240, area.verticalScrollBar().maximum()))
+    area.horizontalScrollBar().setValue(min(60, area.horizontalScrollBar().maximum()))
+    viewport = area.viewport().size()
+    host = area.widget()
+    before = (
+        (area.horizontalScrollBar().value() + viewport.width() / 2) / max(1, host.width()),
+        (area.verticalScrollBar().value() + viewport.height() / 2) / max(1, host.height()),
+    )
+    window._set_zoom(150)
+    wait_for_render(window, qapp, 2)
+    host = area.widget()
+    after = (
+        (area.horizontalScrollBar().value() + viewport.width() / 2) / max(1, host.width()),
+        (area.verticalScrollBar().value() + viewport.height() / 2) / max(1, host.height()),
+    )
+    assert after[0] == pytest.approx(before[0], abs=0.03)
+    assert after[1] == pytest.approx(before[1], abs=0.03)
+    assert window.active_page == 2
+
+    normal_reset = next(
+        button for button in window._reader_toolbar.findChildren(main_window.QToolButton)
+        if button.toolTip().startswith("Reset zoom")
+    )
+    normal_reset.click()
+    wait_for_render(window, qapp, 2)
+    assert window.zoom_percent == 100 and window.active_page == 2
+
+    window._set_zoom(500)
+    wait_for_render(window, qapp, 2)
+    assert window.zoom_percent == 200
+    window._set_zoom(10)
+    wait_for_render(window, qapp, 2)
+    assert window.zoom_percent == 60
+
+    window._set_zoom(100)
+    wait_for_render(window, qapp, 2)
+    editor = QLineEdit(window)
+    editor.setText("note editor")
+    editor.setCursorPosition(1)
+    editor.show()
+    editor.setFocus()
+    qapp.processEvents()
+    send_key(editor, Qt.Key.Key_Right, Qt.KeyboardModifier.NoModifier, qapp)
+    assert editor.cursorPosition() == 2 and window.active_page == 2
+    editor.hide()
+    window.page_input.setFocus()
+    qapp.processEvents()
+    assert all(not shortcut.isEnabled() for shortcut in window._reader_shortcuts)
+    send_key(window.page_input, Qt.Key.Key_Right, Qt.KeyboardModifier.NoModifier, qapp)
+    assert window.active_page == 2
+
+    window._annotation_tool_buttons["select"].setFocus()
+    qapp.processEvents()
+    send_key(window, Qt.Key.Key_Right, Qt.KeyboardModifier.NoModifier, qapp)
+    assert window.active_page == 3
+    wait_for_render(window, qapp, 3)
+    send_key(window, Qt.Key.Key_Left, Qt.KeyboardModifier.NoModifier, qapp)
+    assert window.active_page == 2
+    wait_for_render(window, qapp, 2)
+    send_key(window, Qt.Key.Key_PageUp, Qt.KeyboardModifier.NoModifier, qapp)
+    assert window.active_page == 1
+    wait_for_render(window, qapp, 1)
+    send_key(window, Qt.Key.Key_PageDown, Qt.KeyboardModifier.NoModifier, qapp)
+    assert window.active_page == 2
+    wait_for_render(window, qapp, 2)
+    send_key(window, Qt.Key.Key_Plus, Qt.KeyboardModifier.ControlModifier, qapp)
+    assert window.zoom_percent == 110
+    wait_for_render(window, qapp, 2)
+    send_key(window, Qt.Key.Key_Minus, Qt.KeyboardModifier.ControlModifier, qapp)
+    assert window.zoom_percent == 100
+    wait_for_render(window, qapp, 2)
+    send_key(window, Qt.Key.Key_0, Qt.KeyboardModifier.ControlModifier, qapp)
+    assert window.zoom_percent == 100
+    wait_for_render(window, qapp, 2)
+    window._enter_fullscreen()
+    assert window.isFullScreen() and window._annotation_tool_bar.isVisible()
+    label = window._reader_image
+    fullscreen_wheel = QWheelEvent(
+        QPointF(80, 90),
+        QPointF(label.mapToGlobal(QPoint(80, 90))),
+        QPoint(0, 0),
+        QPoint(0, 120),
+        Qt.MouseButton.NoButton,
+        Qt.KeyboardModifier.ControlModifier,
+        Qt.ScrollPhase.NoScrollPhase,
+        False,
+    )
+    QApplication.sendEvent(label, fullscreen_wheel)
+    qapp.processEvents()
+    wait_for_render(window, qapp, 2)
+    assert window.zoom_percent == 110 and window.active_page == 2
+    window._exit_fullscreen()
+    assert window.database.get_reference(ref_id).last_page == 2
+    window.close()
+    window._render_pool.waitForDone(5000)

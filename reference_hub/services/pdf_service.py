@@ -1,0 +1,284 @@
+"""Embedded PDF document loading and rendering through PyMuPDF."""
+
+from __future__ import annotations
+
+import re
+import shutil
+import subprocess
+import tempfile
+import xml.etree.ElementTree as ET
+from dataclasses import dataclass
+from pathlib import Path
+
+from PySide6.QtGui import QImage
+
+try:
+    import fitz  # type: ignore[import-not-found]
+except ImportError:  # Shown in-app as an actionable dependency message.
+    fitz = None  # type: ignore[assignment]
+
+
+class PdfError(Exception):
+    """A user-displayable PDF error."""
+
+
+@dataclass(frozen=True)
+class PdfWord:
+    text: str
+    x0: float
+    y0: float
+    x1: float
+    y1: float
+
+
+@dataclass(frozen=True)
+class PageTextGeometry:
+    """Extracted word bounds and page size, all in PDF points (top-left origin)."""
+
+    width: float
+    height: float
+    words: tuple[PdfWord, ...]
+
+
+def _xml10_text(value: str) -> str:
+    """Drop PDF text control characters that Poppler can emit into its XML."""
+    return "".join(
+        character
+        for character in value
+        if (
+            ord(character) in {0x9, 0xA, 0xD}
+            or 0x20 <= ord(character) <= 0xD7FF
+            or 0xE000 <= ord(character) <= 0xFFFD
+            or 0x10000 <= ord(character) <= 0x10FFFF
+        )
+    )
+
+
+def engine_available() -> bool:
+    return fitz is not None or (shutil.which("pdfinfo") is not None and shutil.which("pdftoppm") is not None)
+
+
+class PdfDocument:
+    def __init__(self, path: Path, password: str | None = None) -> None:
+        if not path.is_file():
+            raise PdfError("This PDF is unavailable. It may have been moved or deleted.")
+        self._path = path
+        self._password = password
+        self._uses_fitz = fitz is not None
+        self._closed = False
+        self._pdfinfo = shutil.which("pdfinfo")
+        self._pdftoppm = shutil.which("pdftoppm")
+        self._pdftotext = shutil.which("pdftotext")
+
+        if self._uses_fitz:
+            try:
+                document = fitz.open(str(path))
+            except Exception as error:
+                raise PdfError(f"Reference Hub couldn't open this file as a PDF.\n\n{error}") from error
+            try:
+                if not document.is_pdf:
+                    raise PdfError("This file isn't a readable PDF document.")
+                if document.needs_pass and (not password or not document.authenticate(password)):
+                    raise PdfError("This PDF is password-protected. The password was not accepted.")
+                self._page_count = document.page_count
+            except PdfError:
+                raise
+            except Exception as error:
+                raise PdfError(f"Reference Hub couldn't inspect this PDF.\n\n{error}") from error
+            finally:
+                document.close()
+        else:
+            if not self._pdfinfo or not self._pdftoppm:
+                raise PdfError(
+                    "The PDF reader needs PyMuPDF or Poppler. Install app dependencies with:\n\n"
+                    "python3 -m pip install -r requirements.txt\n\n"
+                    "On Ubuntu, Poppler can also be installed with: sudo apt install poppler-utils"
+                )
+            args = [self._pdfinfo]
+            if password:
+                args.extend(["-upw", password])
+            args.append(str(path))
+            try:
+                result = subprocess.run(args, capture_output=True, text=True, timeout=25, check=False)
+            except (OSError, subprocess.TimeoutExpired) as error:
+                raise PdfError(f"Reference Hub couldn't inspect this PDF.\n\n{error}") from error
+            if result.returncode != 0:
+                detail = (result.stderr or result.stdout).strip()
+                lowered = detail.lower()
+                if any(word in lowered for word in ("password", "encrypted", "incorrect password")):
+                    raise PdfError("This PDF is password-protected. The password was not accepted.")
+                raise PdfError(f"Reference Hub couldn't read this PDF.\n\n{detail or 'Unknown PDF error.'}")
+            match = re.search(r"^Pages:\s+(\d+)\s*$", result.stdout, re.MULTILINE)
+            if not match:
+                raise PdfError("Reference Hub couldn't determine the number of pages in this PDF.")
+            self._page_count = int(match.group(1))
+
+        if self._page_count < 1:
+            raise PdfError("This PDF doesn't contain any pages.")
+
+    @property
+    def page_count(self) -> int:
+        return self._page_count
+
+    def render(self, page_number: int, zoom_percent: int) -> QImage:
+        if self._closed:
+            raise PdfError("This PDF is no longer open. Reopen the reference and try again.")
+        page_index = max(0, min(self.page_count - 1, page_number - 1))
+        zoom = max(40, min(250, zoom_percent)) / 100
+        if not self._uses_fitz:
+            maximum_dimension = max(700, int(1180 * zoom))
+            with tempfile.TemporaryDirectory(prefix="reference-hub-") as temp_dir:
+                prefix = Path(temp_dir) / "page"
+                args = [
+                    self._pdftoppm,
+                    "-f",
+                    str(page_index + 1),
+                    "-l",
+                    str(page_index + 1),
+                    "-singlefile",
+                    "-png",
+                    "-scale-to",
+                    str(maximum_dimension),
+                ]
+                if self._password:
+                    args.extend(["-upw", self._password])
+                args.extend([str(self._path), str(prefix)])
+                try:
+                    result = subprocess.run(args, capture_output=True, text=True, timeout=60, check=False)
+                except (OSError, subprocess.TimeoutExpired) as error:
+                    raise PdfError(f"Reference Hub couldn't render this page.\n\n{error}") from error
+                if result.returncode != 0:
+                    detail = (result.stderr or result.stdout).strip()
+                    raise PdfError(f"Reference Hub couldn't render this page.\n\n{detail}")
+                image = QImage(str(prefix.with_suffix(".png")))
+                if image.isNull():
+                    raise PdfError("Reference Hub couldn't render this page as an image.")
+                return image.copy()
+
+        document = None
+        try:
+            # Each render owns its PyMuPDF document. PyMuPDF documents are not shared
+            # between threads; the UI renders pages in a worker so this must stay local.
+            document = fitz.open(str(self._path))
+            if document.needs_pass and (
+                not self._password or not document.authenticate(self._password)
+            ):
+                raise PdfError("This PDF is password-protected. The password was not accepted.")
+            page = document.load_page(page_index)
+            pixmap = page.get_pixmap(
+                matrix=fitz.Matrix(zoom, zoom),
+                colorspace=fitz.csRGB,
+                alpha=False,
+                annots=True,
+            )
+            if pixmap.width <= 0 or pixmap.height <= 0 or pixmap.stride < pixmap.width * 3:
+                raise PdfError("The PDF renderer returned invalid page dimensions.")
+            samples = pixmap.samples
+            if len(samples) < pixmap.stride * pixmap.height:
+                raise PdfError("The PDF renderer returned incomplete page image data.")
+            image = QImage(
+                samples,
+                pixmap.width,
+                pixmap.height,
+                pixmap.stride,
+                QImage.Format.Format_RGB888,
+            ).copy()
+            if image.isNull():
+                raise PdfError("Qt couldn't convert the rendered PDF page into an image.")
+            image = image.convertToFormat(QImage.Format.Format_RGB32)
+            if image.isNull():
+                raise PdfError("Qt couldn't prepare the rendered PDF page for display.")
+            return image
+        except PdfError:
+            raise
+        except Exception as error:
+            raise PdfError(f"This page couldn't be rendered.\n\n{error}") from error
+        finally:
+            if document is not None:
+                document.close()
+
+    def text_geometry(self, page_number: int) -> PageTextGeometry:
+        """Return selectable word boxes in page points without changing the source PDF."""
+        if self._closed:
+            raise PdfError("This PDF is no longer open. Reopen the reference and try again.")
+        page_number = max(1, min(self.page_count, page_number))
+        if self._uses_fitz:
+            document = None
+            try:
+                document = fitz.open(str(self._path))
+                if document.needs_pass and (
+                    not self._password or not document.authenticate(self._password)
+                ):
+                    raise PdfError("This PDF is password-protected. The password was not accepted.")
+                page = document.load_page(page_number - 1)
+                rect = page.rect
+                words_list = []
+                for word in page.get_text("words", sort=True):
+                    if len(word) < 5 or not str(word[4]).strip():
+                        continue
+                    # Text extraction uses unrotated page coordinates; the pixmap
+                    # displays the page rotation, so transform boxes before mapping
+                    # them onto the rendered image.
+                    word_rect = fitz.Rect(word[:4]) * page.rotation_matrix
+                    words_list.append(
+                        PdfWord(
+                            str(word[4]),
+                            float(word_rect.x0),
+                            float(word_rect.y0),
+                            float(word_rect.x1),
+                            float(word_rect.y1),
+                        )
+                    )
+                words = tuple(words_list)
+                return PageTextGeometry(float(rect.width), float(rect.height), words)
+            except PdfError:
+                raise
+            except Exception as error:
+                raise PdfError(f"Text selection isn't available on this page.\n\n{error}") from error
+            finally:
+                if document is not None:
+                    document.close()
+
+        if not self._pdftotext:
+            raise PdfError(
+                "Text selection needs PyMuPDF or Poppler's pdftotext utility. "
+                "The page can still be viewed, but text annotations are unavailable."
+            )
+        args = [self._pdftotext, "-enc", "UTF-8", "-bbox", "-f", str(page_number), "-l", str(page_number)]
+        if self._password:
+            args.extend(["-upw", self._password])
+        args.extend([str(self._path), "-"])
+        try:
+            result = subprocess.run(args, capture_output=True, text=True, timeout=25, check=False)
+        except (OSError, subprocess.TimeoutExpired) as error:
+            raise PdfError(f"Text selection isn't available on this page.\n\n{error}") from error
+        if result.returncode != 0:
+            detail = (result.stderr or result.stdout).strip()
+            raise PdfError(f"Text selection isn't available on this page.\n\n{detail or 'Text extraction failed.'}")
+        try:
+            # Text embedded in otherwise valid PDFs can contain XML 1.0 control
+            # characters. Poppler copies those into <word> text, so filter them
+            # before parsing the page boxes.
+            root = ET.fromstring(_xml10_text(result.stdout))
+            page = next(element for element in root.iter() if element.tag.endswith("page"))
+            width = float(page.attrib["width"])
+            height = float(page.attrib["height"])
+            words = tuple(
+                PdfWord(
+                    "".join(element.itertext()),
+                    float(element.attrib["xMin"]),
+                    float(element.attrib["yMin"]),
+                    float(element.attrib["xMax"]),
+                    float(element.attrib["yMax"]),
+                )
+                for element in page.iter()
+                if element.tag.endswith("word") and "xMin" in element.attrib
+            )
+        except (ET.ParseError, StopIteration, KeyError, ValueError) as error:
+            raise PdfError(f"Text selection isn't available on this page.\n\n{error}") from error
+        if width <= 0 or height <= 0:
+            raise PdfError("Text selection isn't available because the PDF page has invalid dimensions.")
+        return PageTextGeometry(width, height, words)
+
+    def close(self) -> None:
+        self._closed = True
