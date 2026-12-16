@@ -31,7 +31,7 @@ The SQLite library is created automatically in the user's application-data direc
 - Drag across selectable PDF text, then use **Annotate** to add yellow, green, or blue highlights, underlines, and text-attached notes.
 - Add notes to a page or drag a rectangle to attach a note to a diagram or equation.
 - Review, navigate to, edit, recolor, or remove annotations in the reader's Annotations panel.
-- Use the fixed reader tool rail for text selection, highlighting, freehand pen, erasing, and pinned notes; it stays visible in Full Screen.
+- Use the fixed reader tool rail for text selection, word-bounded highlighting, area notes, freehand pen, erasing, and pinned notes; it stays visible in Full Screen.
 - Undo and redo annotation additions and erasures with the tool rail or Ctrl+Z / Ctrl+Shift+Z.
 - Zoom from 60% to 200% with the reader controls or Ctrl+wheel; Reset returns to 100%.
 - Navigate with Left/Right Arrow or Page Up/Page Down. Ctrl+Plus, Ctrl+Minus, Ctrl+0, and F11 provide zoom and Full Screen shortcuts; Esc exits Full Screen.

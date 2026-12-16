@@ -74,7 +74,7 @@ class AnnotationPageLabel(QLabel):
         self.setCursor(Qt.CursorShape.CrossCursor)
 
     def set_active_tool(self, tool: str, color: str | None = None) -> None:
-        if tool not in {"select", "highlight", "pen", "eraser", "pin"}:
+        if tool not in {"select", "highlight", "area", "pen", "eraser", "pin"}:
             raise ValueError(f"Unsupported PDF tool: {tool}")
         self._active_tool = tool
         if color:
@@ -90,6 +90,7 @@ class AnnotationPageLabel(QLabel):
         cursor = {
             "select": Qt.CursorShape.IBeamCursor if self._words else Qt.CursorShape.ArrowCursor,
             "highlight": Qt.CursorShape.IBeamCursor if self._words else Qt.CursorShape.ArrowCursor,
+            "area": Qt.CursorShape.CrossCursor,
             "pen": Qt.CursorShape.CrossCursor,
             "eraser": Qt.CursorShape.CrossCursor,
             "pin": Qt.CursorShape.PointingHandCursor,
@@ -107,7 +108,7 @@ class AnnotationPageLabel(QLabel):
 
     def mousePressEvent(self, event: QMouseEvent) -> None:  # noqa: N802 - Qt override
         if event.button() == Qt.MouseButton.LeftButton:
-            if self._selection_mode == "text" and self._active_tool in {"select", "highlight"}:
+            if self._selection_mode == "text" and self._active_tool in {"select", "highlight", "area"}:
                 annotation_id = self._note_at(event.position())
                 if annotation_id is not None:
                     self.noteActivated.emit(annotation_id)
@@ -118,8 +119,15 @@ class AnnotationPageLabel(QLabel):
                 event.accept()
                 return
             self._drag_start = event.position()
-            self._drag_end = event.position()
-            self._live_points = [event.position()]
+            if self._uses_rectangle_gesture():
+                self._drag_end = event.position()
+            else:
+                self._drag_end = None
+            self._live_points = (
+                [event.position()]
+                if self._active_tool in {"pen", "eraser"} and self._selection_mode != "area"
+                else []
+            )
             self._selected_rects = []
             self._selected_text = ""
             self.update()
@@ -129,8 +137,9 @@ class AnnotationPageLabel(QLabel):
 
     def mouseMoveEvent(self, event: QMouseEvent) -> None:  # noqa: N802 - Qt override
         if self._drag_start is not None:
-            self._drag_end = event.position()
-            if self._active_tool in {"pen", "eraser"} and self._selection_mode != "area":
+            if self._uses_rectangle_gesture():
+                self._drag_end = event.position()
+            elif self._active_tool in {"pen", "eraser"} and self._selection_mode != "area":
                 if not self._live_points or (self._live_points[-1] - event.position()).manhattanLength() >= 2:
                     self._live_points.append(event.position())
             self.update()
@@ -142,12 +151,15 @@ class AnnotationPageLabel(QLabel):
         if event.button() != Qt.MouseButton.LeftButton or self._drag_start is None:
             super().mouseReleaseEvent(event)
             return
-        self._drag_end = event.position()
-        if self._selection_mode == "area":
+        if self._uses_rectangle_gesture():
+            self._drag_end = event.position()
+
+        if self._is_area_selection():
             pixel_rect = self._drag_pixel_rect()
             self._drag_start = None
             self._drag_end = None
-            self._selection_mode = "text"
+            if self._active_tool != "area":
+                self._selection_mode = "text"
             if pixel_rect is not None:
                 page_rect = self._pixel_rect_to_page(pixel_rect)
                 self._selected_rects = [page_rect]
@@ -252,7 +264,7 @@ class AnnotationPageLabel(QLabel):
             painter.setBrush(tint)
             painter.drawRect(mapped)
 
-        drag = self._drag_pixel_rect()
+        drag = self._drag_preview_rect()
         if drag is not None:
             tint = QColor("#88a7ff")
             tint.setAlpha(52)
@@ -326,6 +338,17 @@ class AnnotationPageLabel(QLabel):
         rect = QRectF(self._drag_start, self._drag_end).normalized()
         return rect if rect.width() >= 4 and rect.height() >= 4 else None
 
+    def _is_area_selection(self) -> bool:
+        return self._active_tool == "area" or self._selection_mode == "area"
+
+    def _uses_rectangle_gesture(self) -> bool:
+        return self._active_tool in {"select", "highlight", "area"} or self._selection_mode == "area"
+
+    def _drag_preview_rect(self) -> QRectF | None:
+        if not self._uses_rectangle_gesture():
+            return None
+        return self._drag_pixel_rect()
+
     @staticmethod
     def _word_rect(word: PdfWord) -> tuple[float, float, float, float]:
         return (word.x0, word.y0, word.x1, word.y1)
@@ -355,20 +378,13 @@ class AnnotationPageLabel(QLabel):
             else:
                 line.append(word)
         lines.sort(key=lambda line: min(item.y0 for item in line))
-        rects: list[tuple[float, float, float, float]] = []
+        word_rects: list[tuple[float, float, float, float]] = []
         text_lines: list[str] = []
         for line in lines:
             line.sort(key=lambda word: word.x0)
-            rects.append(
-                (
-                    min(word.x0 for word in line),
-                    min(word.y0 for word in line),
-                    max(word.x1 for word in line),
-                    max(word.y1 for word in line),
-                )
-            )
+            word_rects.extend(AnnotationPageLabel._word_rect(word) for word in line)
             text_lines.append(" ".join(word.text for word in line))
-        return "\n".join(text_lines), rects
+        return "\n".join(text_lines), word_rects
 
     def _marker_position(self, annotation: object) -> QPointF | None:
         if not self.has_page_geometry:

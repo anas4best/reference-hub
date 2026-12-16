@@ -68,6 +68,7 @@ def svg_icon(name: str, color: str = "#a9b5c8", size: int = 20) -> QIcon:
         "open": "M14 3h7v7 M21 3l-9 9 M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6",
         "select": "m5 3 13 10-6 1.2-2.4 6.1z M12.2 14.2l4.2 6",
         "highlight": "M4 16.5 15.8 4.7l3.5 3.5L7.5 20H4z M3 21h18",
+        "area": "M4 4h16v16H4z M4 10h16 M10 4v16",
         "pen": "m4 20 4.2-1 10.6-10.6a2.1 2.1 0 0 0-3-3L5.2 16z M14.5 7.5l3 3",
         "eraser": "m7 17 9.7-10a2.1 2.1 0 0 1 3 3L11 19H7l-3-3 8.8-9 M12 19h8",
         "pin": "M12 21s7-6.3 7-12a7 7 0 1 0-14 0c0 5.7 7 12 7 12z M12 9.5a2 2 0 1 0 0-4 2 2 0 0 0 0 4z",
@@ -1192,7 +1193,8 @@ class MainWindow(QMainWindow):
         self._annotation_tool_group.setExclusive(True)
         tool_specs = (
             ("select", "select", "Select text (normal reading tool)"),
-            ("highlight", "highlight", "Highlight selected PDF text"),
+            ("highlight", "highlight", "Highlight selected PDF text by word bounds"),
+            ("area", "area", "Area selection for diagrams and page notes"),
             ("pen", "pen", "Draw a freehand pen stroke"),
             ("eraser", "eraser", "Erase a saved annotation or pen stroke; Ctrl+Z can undo"),
             ("pin", "pin", "Place a pin and attach a note"),
@@ -1261,6 +1263,7 @@ class MainWindow(QMainWindow):
         labels = {
             "select": "Text selection tool active",
             "highlight": "Highlight tool active. Drag across PDF text.",
+            "area": "Area selection active. Drag around a diagram or region to attach a note.",
             "pen": "Pen tool active. Drag to draw on the page.",
             "eraser": "Eraser active. Drag across an annotation to remove it.",
             "pin": "Pin tool active. Click a page location to attach a note.",
@@ -1641,8 +1644,8 @@ class MainWindow(QMainWindow):
         )
         if not accepted or not note.strip():
             return
+        self._set_annotation_tool("area")
         self._pending_area_note = note.strip()
-        self._reader_image.set_area_selection_mode()
         self.statusBar().showMessage("Drag a rectangle over the diagram, equation, or figure.", 8000)
 
     def _save_pen_stroke(self, points: object) -> None:
@@ -1750,9 +1753,19 @@ class MainWindow(QMainWindow):
         return True
 
     def _on_area_selected(self, rect: object) -> None:
-        if not self._pending_area_note or not isinstance(rect, tuple):
+        if not isinstance(rect, tuple):
             return
-        self._annotation_saved("area_note", self._pending_area_note, positions=[rect])
+        note = self._pending_area_note
+        if not note and self._annotation_tool == "area":
+            note, accepted = QInputDialog.getMultiLineText(
+                self, "Note on selected area", f"Page {self.active_page} note:", ""
+            )
+            if not accepted or not note.strip():
+                if self._reader_image:
+                    self._reader_image.clear_selection()
+                return
+        if note and note.strip():
+            self._annotation_saved("area_note", note.strip(), positions=[rect])
 
     def _activate_annotation(self, annotation: Annotation) -> None:
         if annotation.page_number != self.active_page:

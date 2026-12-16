@@ -150,7 +150,7 @@ def test_fixed_annotation_tools_pen_pin_eraser_undo_and_redo(
     label.set_page_geometry(window.active_document.text_geometry(1))
 
     assert window._annotation_tool_bar.isVisible()
-    assert set(window._annotation_tool_buttons) == {"select", "highlight", "pen", "eraser", "pin"}
+    assert set(window._annotation_tool_buttons) == {"select", "highlight", "area", "pen", "eraser", "pin"}
     window._annotation_tool_buttons["select"].click()
     assert window._annotation_tool == "select"
 
@@ -178,9 +178,26 @@ def test_fixed_annotation_tools_pen_pin_eraser_undo_and_redo(
     assert next(item for item in window.database.list_annotations(ref_id) if item.kind == "highlight").color == "blue"
 
     window._annotation_tool_buttons["pen"].click()
-    drag(label, QPointF(25, 125), QPointF(95, 185), qapp)
+    pen_path = [
+        QPointF(25, 125),
+        QPointF(42, 138),
+        QPointF(64, 132),
+        QPointF(78, 154),
+        QPointF(95, 185),
+    ]
+    send_mouse(label, QEvent.Type.MouseButtonPress, pen_path[0], Qt.MouseButton.LeftButton, Qt.MouseButton.LeftButton)
+    for point in pen_path[1:-1]:
+        send_mouse(label, QEvent.Type.MouseMove, point, Qt.MouseButton.NoButton, Qt.MouseButton.LeftButton)
+        assert label._drag_preview_rect() is None
+    send_mouse(label, QEvent.Type.MouseButtonRelease, pen_path[-1], Qt.MouseButton.LeftButton, Qt.MouseButton.NoButton)
+    qapp.processEvents()
     pen = next(item for item in window.database.list_annotations(ref_id) if item.kind == "pen")
-    assert len(pen.stroke_points) >= 2 and pen.color == "green"
+    assert len(pen.stroke_points) >= 4 and pen.color == "green" and pen.positions == []
+    assert any(
+        (pen.stroke_points[i][0] - pen.stroke_points[0][0]) * (pen.stroke_points[i + 1][1] - pen.stroke_points[0][1])
+        != (pen.stroke_points[i + 1][0] - pen.stroke_points[0][0]) * (pen.stroke_points[i][1] - pen.stroke_points[0][1])
+        for i in range(1, len(pen.stroke_points) - 1)
+    )
     window._undo_annotation()
     assert all(item.kind != "pen" for item in window.database.list_annotations(ref_id))
     window._redo_annotation()
@@ -196,6 +213,11 @@ def test_fixed_annotation_tools_pen_pin_eraser_undo_and_redo(
     window._redo_annotation()
     assert any(item.kind == "pin_note" for item in window.database.list_annotations(ref_id))
 
+    window._annotation_tool_buttons["area"].click()
+    drag(label, QPointF(145, 95), QPointF(180, 116), qapp)
+    area_note = next(item for item in window.database.list_annotations(ref_id) if item.kind == "area_note")
+    assert len(area_note.positions) == 1 and window._annotation_tool == "area"
+
     window._set_zoom(150)
     wait_for_render(window, qapp, 1)
     scaled_point = window._reader_image._page_point_to_widget(pen.stroke_points[-1])
@@ -209,6 +231,7 @@ def test_fixed_annotation_tools_pen_pin_eraser_undo_and_redo(
     assert all(item.kind != "pen" for item in window.database.list_annotations(ref_id))
     assert any(item.kind == "highlight" for item in window.database.list_annotations(ref_id))
     assert any(item.kind == "pin_note" for item in window.database.list_annotations(ref_id))
+    assert any(item.kind == "area_note" for item in window.database.list_annotations(ref_id))
     window._undo_annotation()
     assert any(item.kind == "pen" for item in window.database.list_annotations(ref_id))
     window._redo_annotation()
@@ -221,7 +244,7 @@ def test_fixed_annotation_tools_pen_pin_eraser_undo_and_redo(
     assert hashlib.sha256(source.read_bytes()).hexdigest() == source_hash
     reopened = LibraryDatabase(db_path)
     assert reopened.get_reference(ref_id).last_page == 1
-    assert {item.kind for item in reopened.list_annotations(ref_id)} == {"highlight", "pin_note"}
+    assert {item.kind for item in reopened.list_annotations(ref_id)} == {"highlight", "pin_note", "area_note"}
 
 
 def test_zoom_wheel_reset_anchor_and_page_shortcuts_skip_text_inputs(

@@ -195,6 +195,7 @@ def test_page_widget_selects_word_boxes_and_maps_annotations_at_zoom(annotation_
             ),
         )
     )
+    label.set_active_tool("highlight", "green")
     label.show()
     annotation_qapp.processEvents()
     selections: list[tuple[str, object]] = []
@@ -203,18 +204,53 @@ def test_page_widget_selects_word_boxes_and_maps_annotations_at_zoom(annotation_
     assert selections
     text, rects = selections[-1]
     assert text == "State-space representation"
-    assert len(rects) == 1
-    assert rects[0][0] == 50 and rects[0][2] == 185
+    assert rects == [(50, 100, 105, 120), (110, 100, 185, 120)]
 
     mapped_100 = label._page_rect_to_widget(rects[0])
     assert mapped_100.x() == pytest.approx(100)
+    assert mapped_100.width() == pytest.approx(110)
     enlarged = QImage(900, 1200, QImage.Format.Format_RGB32)
     enlarged.fill(QColor("white"))
     label.setPixmap(QPixmap.fromImage(enlarged))
     label.setFixedSize(enlarged.size())
     mapped_150 = label._page_rect_to_widget(rects[0])
     assert mapped_150.x() == pytest.approx(150)
-    assert mapped_150.width() == pytest.approx(405)
+    assert mapped_150.width() == pytest.approx(165)
+    label.close()
+
+
+def test_highlight_selection_uses_word_bounds_for_word_sentence_and_multiple_lines(annotation_qapp) -> None:
+    words = (
+        PdfWord("State-space", 20, 40, 70, 56),
+        PdfWord("representation", 75, 40, 165, 56),
+        PdfWord("for", 170, 40, 190, 56),
+        PdfWord("control", 195, 40, 245, 56),
+        PdfWord("systems", 250, 40, 315, 56),
+        PdfWord("is", 20, 65, 34, 81),
+        PdfWord("important", 38, 65, 100, 81),
+    )
+    label = AnnotationPageLabel()
+    image = QImage(700, 800, QImage.Format.Format_RGB32)
+    image.fill(QColor("white"))
+    label.setPixmap(QPixmap.fromImage(image))
+    label.setFixedSize(image.size())
+    label.set_page_geometry(PageTextGeometry(350, 400, words))
+    label.set_active_tool("highlight", "blue")
+    label.show()
+    annotation_qapp.processEvents()
+
+    selected: list[tuple[str, object]] = []
+    label.textSelected.connect(lambda text, rects: selected.append((text, rects)))
+    send_drag(label, QPointF(39, 79), QPointF(142, 113), annotation_qapp)
+    assert selected[-1] == ("State-space", [(20, 40, 70, 56)])
+
+    send_drag(label, QPointF(39, 79), QPointF(632, 113), annotation_qapp)
+    assert selected[-1][0] == "State-space representation for control systems"
+    assert selected[-1][1] == [(word.x0, word.y0, word.x1, word.y1) for word in words[:5]]
+
+    send_drag(label, QPointF(39, 79), QPointF(632, 163), annotation_qapp)
+    assert selected[-1][0] == "State-space representation for control systems\nis important"
+    assert selected[-1][1] == [(word.x0, word.y0, word.x1, word.y1) for word in words]
     label.close()
 
 
@@ -282,6 +318,9 @@ def test_reader_annotation_workflow_persists_and_keeps_progress(tmp_path: Path, 
     window._save_highlight("yellow")
     saved = window.database.list_annotations(reference_id)
     assert len(saved) == 1 and saved[0].kind == "highlight"
+    assert saved[0].positions == [
+        (word.x0, word.y0, word.x1, word.y1) for word in selected_words
+    ]
     window._change_annotation_color(saved[0], "green")
     assert window.database.list_annotations(reference_id)[0].color == "green"
     window._delete_annotation(window.database.list_annotations(reference_id)[0])
@@ -314,9 +353,9 @@ def test_reader_annotation_workflow_persists_and_keeps_progress(tmp_path: Path, 
     wait_for_render(window, annotation_qapp, 2)
     window._add_page_note()
     window._begin_area_note()
-    assert window._pending_area_note and window._reader_image._selection_mode == "area"
+    assert window._pending_area_note and window._annotation_tool == "area"
     send_drag(window._reader_image, QPointF(60, 90), QPointF(320, 260), annotation_qapp)
-    assert window._reader_image._selection_mode == "text"
+    assert window._reader_image._selection_mode == "text" and window._annotation_tool == "area"
     page_two_items = window.database.list_annotations(reference_id, 2)
     assert {item.kind for item in page_two_items} == {"page_note", "area_note"}
     area_note = next(item for item in page_two_items if item.kind == "area_note")
