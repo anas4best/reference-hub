@@ -1,3 +1,7 @@
+<div align="center">
+  <img src="assets/branding/reference_hub_banner.png" alt="Reference Hub — Your Engineering Knowledge Workspace" width="100%">
+</div>
+
 # Reference Hub
 
 Reference Hub is a local-first desktop library for engineering PDFs. It keeps your PDFs where they are, organizes links to them by subject, reads them in the app, and remembers the last page you visited.
