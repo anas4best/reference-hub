@@ -45,6 +45,11 @@ def test_global_search_from_dashboard_shows_matching_references(tmp_path: Path, 
     qapp.processEvents()
     labels = [label.text() for label in window.content_stack.currentWidget().findChildren(QLabel)]
     assert "No matching references" in labels
+    window.search_input.clear()
+    qapp.processEvents()
+    labels = [label.text() for label in window.content_stack.currentWidget().findChildren(QLabel)]
+    assert "Fundamentals of Aerodynamics" in labels
+    assert "Introduction to Robotics" in labels
     window.close()
 
 

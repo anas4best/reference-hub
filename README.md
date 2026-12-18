@@ -54,6 +54,16 @@ Password-protected PDFs prompt for a password when opened. Encrypted documents t
 
 If installing PyMuPDF is unavailable on your network, install Poppler on Ubuntu with `sudo apt install poppler-utils`; Reference Hub will use it automatically.
 
+## Study workspace
+
+Open **Reading Analytics** in the sidebar to review activity, reference and subject breakdowns, and daily or weekly goals. Select a time range and switch the chart between daily, weekly, and monthly views. Select a reference in the table to mark it completed or return it to reading. Completion is explicit.
+
+Tracking begins when a rendered PDF is interacted with in the foreground. The default inactivity limit is two minutes and can be changed on the analytics page. Checkpoints are saved during reading and interrupted sessions end at their last checkpoint. Historical reading positions do not supply historical activity. Pages read count each page once per session. Reference coverage counts distinct pages across sessions and is separate from the current position and document length. Daily averages include days without activity in the selected range. Weeks begin on Monday.
+
+Open **Personal Notes** to browse notes by subject or reference. In the reader, choose **Notes** to open a resizable side-by-side editor, including in Full Screen. **New** in the reader associates the note with the current page. Select **Go to PDF page** to navigate explicitly. The divider position is remembered when the panel or reader closes.
+
+Notes are Markdown files under the application-data directory’s `Notes/` folder, with subject and reference subdirectories. SQLite stores their metadata and stable associations. Editing is autosaved after a short pause. If a file changes externally, Reference Hub preserves the local draft and offers a copy or reload. Markdown preview supports standard formatting and tables. LaTeX source is preserved, but equations are not typeset in the preview. Deleting a library reference leaves its personal notes available in the workspace.
+
 ## Application icon and launchers
 
 The supplied artwork is preserved in `assets/icons/reference-hub-master.png`. The application uses the generated PNG sizes for Qt and Linux. Windows `.ico` and macOS `.icns` files are also included in `assets/icons/` for distribution.

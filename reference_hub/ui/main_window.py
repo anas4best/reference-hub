@@ -27,6 +27,7 @@ from PySide6.QtWidgets import (
     QPushButton,
     QPlainTextEdit,
     QScrollArea,
+    QSplitter,
     QSizePolicy,
     QSpinBox,
     QStackedWidget,
@@ -40,7 +41,11 @@ from PySide6.QtWidgets import (
 from reference_hub.app_icon import application_icon
 from reference_hub.database import Annotation, LibraryDatabase, Reference
 from reference_hub.services.pdf_service import PageTextGeometry, PdfDocument, PdfError
+from reference_hub.services.personal_notes import NoteStore
+from reference_hub.services.reading_analytics import AnalyticsStore, ReadingTracker
+from reference_hub.ui.analytics_page import AnalyticsPage
 from reference_hub.ui.annotation_view import AnnotationPageLabel
+from reference_hub.ui.notes_workspace import NotesWorkspace
 from reference_hub.ui.reader_study_panel import ReaderStudyPanel
 
 
@@ -79,6 +84,7 @@ def svg_icon(name: str, color: str = "#a9b5c8", size: int = 20) -> QIcon:
         "undo": "M9 14 4 9l5-5 M4 9h9a7 7 0 1 1 0 14h-2",
         "redo": "m15 14 5-5-5-5 M20 9h-9a7 7 0 1 0 0 14h2",
         "reset_zoom": "M4 4v6h6 M4.8 10A8 8 0 1 1 4 14",
+        "analytics": "M4 20h16 M7 16v-5 M12 16V5 M17 16V8",
     }
     path = paths.get(name, paths["library"])
     markup = (
@@ -360,6 +366,22 @@ class MainWindow(QMainWindow):
         super().__init__()
         self.setWindowIcon(application_icon())
         self.database = LibraryDatabase()
+        self.analytics = AnalyticsStore(self.database)
+        self.note_store = NoteStore(self.database)
+        try:
+            idle = max(60, min(3600, int(self.analytics.setting("idle_seconds", "120"))))
+        except ValueError:
+            idle = 120
+        self.reading_tracker = ReadingTracker(self.analytics, idle)
+        self._tracking_timer = QTimer(self)
+        self._tracking_timer.setInterval(5000)
+        self._tracking_timer.timeout.connect(self._tracking_tick)
+        self._tracking_timer.start()
+        self._notes_workspace: NotesWorkspace | None = None
+        self._split_notes: NotesWorkspace | None = None
+        self._reader_splitter: QSplitter | None = None
+        self._notes_normal_toggle: QToolButton | None = None
+        self._notes_full_toggle: QToolButton | None = None
         self.current_page = "dashboard"
         self.category_filter: int | None = None
         self.active_reference: Reference | None = None
@@ -454,6 +476,8 @@ class MainWindow(QMainWindow):
             ("dashboard", "Dashboard", "dashboard"),
             ("library", "My Library", "library"),
             ("categories", "Subjects", "categories"),
+            ("analytics", "Reading Analytics", "analytics"),
+            ("notes", "Personal Notes", "edit"),
         ]
         for key, label, icon_name in nav_items:
             button = QPushButton(label)
@@ -573,10 +597,40 @@ class MainWindow(QMainWindow):
         self._update_reader_shortcuts()
 
     def eventFilter(self, watched, event) -> bool:  # noqa: N802 - Qt override
+        if hasattr(self, "reading_tracker"):
+            kind = event.type()
+            if watched is self and kind in {QEvent.Type.WindowDeactivate, QEvent.Type.WindowStateChange}:
+                QTimer.singleShot(0, self._tracking_tick)
+            elif kind in {QEvent.Type.MouseButtonPress, QEvent.Type.MouseMove, QEvent.Type.Wheel,
+                          QEvent.Type.KeyPress, QEvent.Type.TouchBegin}:
+                if isinstance(watched, QWidget) and watched.window() is self:
+                    self._tracking_interact()
         if event.type() in {QEvent.Type.FocusIn, QEvent.Type.FocusOut}:
             self._update_reader_shortcuts()
             QTimer.singleShot(0, self._update_reader_shortcuts)
         return super().eventFilter(watched, event)
+
+    def _tracking_active(self) -> bool:
+        return (self.current_page == "reader" and self.active_reference is not None
+                and self.active_document is not None and self.isActiveWindow()
+                and not self.isMinimized() and QApplication.activeModalWidget() is None)
+
+    def _tracking_interact(self) -> None:
+        pixmap = self._reader_image.pixmap() if self._reader_image else None
+        if self._tracking_active() and pixmap and not pixmap.isNull():
+            try:
+                self.reading_tracker.interact(self.active_reference.id, self.active_page)
+            except Exception as error:
+                self.statusBar().showMessage(f"Reading activity couldn't be saved: {error}", 5000)
+
+    def _tracking_tick(self) -> None:
+        try:
+            if self._tracking_active():
+                self.reading_tracker.advance()
+            else:
+                self.reading_tracker.pause()
+        except Exception as error:
+            self.statusBar().showMessage(f"Reading activity couldn't be saved: {error}", 5000)
 
     def _focus_is_text_input(self) -> bool:
         focus = QApplication.focusWidget()
@@ -615,13 +669,38 @@ class MainWindow(QMainWindow):
         if self.current_page == "reader":
             return
         if value.strip():
-            self.current_page = "library"
-            self.category_filter = None
-        self._show_page()
+            self._navigate("library")
+        elif self.current_page == "library":
+            self._show_page()
+
+    def _flush_notes(self) -> bool:
+        for workspace in (self._notes_workspace, self._split_notes):
+            if workspace and not workspace.flush():
+                self.statusBar().showMessage("Notes couldn't be saved. Keep the workspace open and try again.", 8000)
+                return False
+        return True
+
+    def _open_note_pdf(self, reference_id: int, page: int, note_id: str) -> None:
+        if not self._flush_notes():
+            return
+        if self.current_page != "reader" or not self.active_reference or self.active_reference.id != reference_id:
+            self._open_reference(reference_id)
+        if self.current_page == "reader" and self.active_reference and self.active_reference.id == reference_id:
+            if page and page != self.active_page:
+                self._set_page(page)
+            self._toggle_notes(True)
+            if self._split_notes:
+                self._split_notes.select_note(note_id)
 
     def _navigate(self, page: str, category_id: int | None = None) -> None:
+        if not self._flush_notes():
+            return
         if page != "reader" and self._fullscreen_active:
             self._exit_fullscreen()
+        if self.current_page == "reader" and page != "reader":
+            self._release_document()
+            self.active_reference = None
+        self._notes_workspace = None
         self.current_page = page
         self.category_filter = category_id if page == "library" else None
         self._show_page()
@@ -632,6 +711,8 @@ class MainWindow(QMainWindow):
             "library": "My Library",
             "categories": "Subjects",
             "reader": "Reading",
+            "analytics": "Reading Analytics",
+            "notes": "Personal Notes",
         }
         self.header_title.setText(titles.get(self.current_page, "Reference Hub"))
         self.search_wrap.setVisible(self.current_page != "reader")
@@ -645,6 +726,14 @@ class MainWindow(QMainWindow):
             widget = self._build_library()
         elif self.current_page == "categories":
             widget = self._build_categories()
+        elif self.current_page == "analytics":
+            page = AnalyticsPage(self.analytics)
+            page.idleChanged.connect(lambda seconds: setattr(self.reading_tracker, "idle_seconds", seconds))
+            widget = self._scroll_page(page)
+        elif self.current_page == "notes":
+            self._notes_workspace = NotesWorkspace(self.note_store)
+            self._notes_workspace.navigateToPdf.connect(self._open_note_pdf)
+            widget = self._notes_workspace
         else:
             widget = self._build_reader()
         previous = self.content_stack.currentWidget()
@@ -1064,6 +1153,12 @@ class MainWindow(QMainWindow):
         title_copy.addWidget(title)
         title_copy.addWidget(metadata)
         title_row.addLayout(title_copy, 1)
+        self._notes_normal_toggle = QToolButton()
+        self._notes_normal_toggle.setText("Notes")
+        self._notes_normal_toggle.setToolTip("Open the resizable personal notes workspace")
+        self._notes_normal_toggle.setCheckable(True)
+        self._notes_normal_toggle.toggled.connect(self._toggle_notes)
+        title_row.addWidget(self._notes_normal_toggle)
         close = QPushButton("Back to library")
         close.setObjectName("quietButton")
         close.setIcon(svg_icon("back", "#acb8cc", 16))
@@ -1196,6 +1291,12 @@ class MainWindow(QMainWindow):
         self._fullscreen_study_toggle.setCheckable(True)
         self._fullscreen_study_toggle.toggled.connect(self._toggle_study_panel)
         fullscreen_layout.addWidget(self._fullscreen_study_toggle)
+        self._notes_full_toggle = QToolButton()
+        self._notes_full_toggle.setText("Notes")
+        self._notes_full_toggle.setCheckable(True)
+        self._notes_full_toggle.setToolTip("Open the resizable personal notes workspace")
+        self._notes_full_toggle.toggled.connect(self._toggle_notes)
+        fullscreen_layout.addWidget(self._notes_full_toggle)
         fullscreen_layout.addStretch(1)
         exit_fullscreen = QPushButton("Exit Full Screen  ·  Esc")
         exit_fullscreen.setObjectName("quietButton")
@@ -1247,7 +1348,13 @@ class MainWindow(QMainWindow):
         self._study_panel.matchesChanged.connect(self._sync_search_overlay)
         self._study_panel.hide()
         reader_content_layout.addWidget(self._study_panel)
-        viewer_layout.addWidget(reader_content, 1)
+        self._split_notes = None
+        self._reader_splitter = QSplitter(Qt.Orientation.Horizontal)
+        self._reader_splitter.setChildrenCollapsible(False)
+        reader_content.setMinimumWidth(360)
+        self._reader_splitter.addWidget(reader_content)
+        self._reader_splitter.setStretchFactor(0, 1)
+        viewer_layout.addWidget(self._reader_splitter, 1)
         layout.addWidget(viewer_shell, 1)
         self._render_current_page()
         return wrapper
@@ -1524,6 +1631,46 @@ class MainWindow(QMainWindow):
         if self._annotations_panel:
             self._annotations_panel.setVisible(show)
         self._refresh_annotations_panel()
+
+    def _toggle_notes(self, show: bool) -> None:
+        if not self._reader_splitter or not self.active_reference:
+            return
+        if not show and self._split_notes and not self._split_notes.flush():
+            show = True
+        for button in (self._notes_normal_toggle, self._notes_full_toggle):
+            if button:
+                button.blockSignals(True)
+                button.setChecked(show)
+                button.blockSignals(False)
+        if show and self._split_notes and not self._split_notes.isHidden():
+            return
+        area = self._reader_area
+        scroll = (area.horizontalScrollBar().value(), area.verticalScrollBar().value()) if area else None
+        if show:
+            if not self._split_notes:
+                self._split_notes = NotesWorkspace(self.note_store, self.active_reference.id, lambda: self.active_page)
+                self._split_notes.setMinimumWidth(320)
+                self._split_notes.closeRequested.connect(lambda: self._toggle_notes(False))
+                self._split_notes.navigateToPdf.connect(self._open_note_pdf)
+                self._reader_splitter.addWidget(self._split_notes)
+            self._split_notes.show()
+            try:
+                ratio = max(0.35, min(0.75, float(self.analytics.setting("notes_split_ratio", "0.58"))))
+            except ValueError:
+                ratio = 0.58
+            width = max(680, self._reader_splitter.width())
+            self._reader_splitter.setSizes([round(width * ratio), round(width * (1 - ratio))])
+        elif self._split_notes:
+            sizes = self._reader_splitter.sizes()
+            if len(sizes) == 2 and sum(sizes):
+                self.analytics.set_setting("notes_split_ratio", str(sizes[0] / sum(sizes)))
+            self._split_notes.hide()
+        if scroll and area:
+            def restore():
+                if self._reader_area is area:
+                    area.horizontalScrollBar().setValue(scroll[0])
+                    area.verticalScrollBar().setValue(scroll[1])
+            QTimer.singleShot(0, restore)
 
     def _toggle_study_panel(self, show: bool) -> None:
         if not self._study_panel:
@@ -2057,6 +2204,7 @@ class MainWindow(QMainWindow):
         self._reader_image.set_page_geometry(
             geometry if isinstance(geometry, PageTextGeometry) else None
         )
+        self._tracking_interact()
         self._sync_search_overlay()
         if self._search_target:
             QTimer.singleShot(0, self._scroll_to_search_match)
@@ -2182,6 +2330,8 @@ class MainWindow(QMainWindow):
         self._render_current_page()
 
     def _open_reference(self, reference_id: int) -> None:
+        if not self._flush_notes():
+            return
         reference = self.database.get_reference(reference_id)
         if not reference:
             return
@@ -2215,16 +2365,21 @@ class MainWindow(QMainWindow):
                 return
 
         self._release_document()
+        self._notes_workspace = None
         self.active_reference = reference
         self.active_document = document
         self.page_total = document.page_count
         self.active_page = max(1, min(reference.last_page, self.page_total))
         self.database.mark_opened(reference_id)
+        self.analytics.remember_page_count(reference_id, self.page_total)
         self.current_page = "reader"
         self._show_page()
+        self._tracking_interact()
         self.statusBar().showMessage(f"Opened {reference.title}", 3500)
 
     def _close_reader(self) -> None:
+        if not self._flush_notes():
+            return
         self._exit_fullscreen()
         self._release_document()
         self.active_reference = None
@@ -2233,6 +2388,16 @@ class MainWindow(QMainWindow):
         self._show_page()
 
     def _release_document(self) -> None:
+        try:
+            self.reading_tracker.pause()
+        except Exception as error:
+            self.statusBar().showMessage(f"Reading activity couldn't be saved: {error}", 5000)
+        if self._reader_splitter and self._split_notes and not self._split_notes.isHidden():
+            sizes = self._reader_splitter.sizes()
+            if len(sizes) == 2 and sum(sizes):
+                self.analytics.set_setting("notes_split_ratio", str(sizes[0] / sum(sizes)))
+        self._split_notes = None
+        self._reader_splitter = None
         self._render_generation += 1
         if self._study_panel:
             self._study_panel.stop()
@@ -2405,5 +2570,9 @@ class MainWindow(QMainWindow):
             QMessageBox.information(self, "Subject still in use", str(error))
 
     def closeEvent(self, event) -> None:  # noqa: N802 - Qt override
+        if not self._flush_notes():
+            event.ignore()
+            return
+        self._tracking_timer.stop()
         self._release_document()
         event.accept()

@@ -122,6 +122,57 @@ class LibraryDatabase:
                     created_at TEXT NOT NULL,
                     PRIMARY KEY(reference_id, page_number)
                 );
+                CREATE TABLE IF NOT EXISTS reading_sessions (
+                    id INTEGER PRIMARY KEY,
+                    reference_id INTEGER NOT NULL REFERENCES library_references(id) ON DELETE CASCADE,
+                    started_at TEXT NOT NULL,
+                    last_activity_at TEXT NOT NULL,
+                    ended_at TEXT,
+                    seconds REAL NOT NULL DEFAULT 0 CHECK(seconds >= 0)
+                );
+                CREATE TABLE IF NOT EXISTS session_pages (
+                    session_id INTEGER NOT NULL REFERENCES reading_sessions(id) ON DELETE CASCADE,
+                    page_number INTEGER NOT NULL CHECK(page_number >= 1),
+                    visited_at TEXT NOT NULL,
+                    PRIMARY KEY(session_id, page_number)
+                );
+                CREATE TABLE IF NOT EXISTS reading_activity (
+                    session_id INTEGER NOT NULL REFERENCES reading_sessions(id) ON DELETE CASCADE,
+                    day TEXT NOT NULL,
+                    seconds REAL NOT NULL DEFAULT 0 CHECK(seconds >= 0),
+                    PRIMARY KEY(session_id, day)
+                );
+                CREATE TABLE IF NOT EXISTS reading_goals (
+                    id INTEGER PRIMARY KEY,
+                    period TEXT NOT NULL CHECK(period IN ('daily', 'weekly')),
+                    metric TEXT NOT NULL CHECK(metric IN ('minutes', 'pages')),
+                    target INTEGER NOT NULL CHECK(target > 0),
+                    enabled INTEGER NOT NULL DEFAULT 1 CHECK(enabled IN (0, 1)),
+                    UNIQUE(period, metric)
+                );
+                CREATE TABLE IF NOT EXISTS reading_completions (
+                    reference_id INTEGER PRIMARY KEY REFERENCES library_references(id) ON DELETE CASCADE,
+                    completed_at TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS reference_page_counts (
+                    reference_id INTEGER PRIMARY KEY REFERENCES library_references(id) ON DELETE CASCADE,
+                    total_pages INTEGER NOT NULL CHECK(total_pages >= 1)
+                );
+                CREATE TABLE IF NOT EXISTS personal_notes (
+                    id TEXT PRIMARY KEY,
+                    reference_id INTEGER REFERENCES library_references(id) ON DELETE SET NULL,
+                    category_id INTEGER REFERENCES categories(id) ON DELETE SET NULL,
+                    reference_title TEXT NOT NULL,
+                    category_name TEXT NOT NULL,
+                    page_number INTEGER CHECK(page_number IS NULL OR page_number >= 1),
+                    title TEXT NOT NULL,
+                    relative_path TEXT NOT NULL UNIQUE,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_notes_reference ON personal_notes(reference_id, updated_at DESC);
+                CREATE INDEX IF NOT EXISTS idx_sessions_reference ON reading_sessions(reference_id, started_at);
+                CREATE TABLE IF NOT EXISTS workspace_settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
                 CREATE TABLE IF NOT EXISTS annotations (
                     id INTEGER PRIMARY KEY,
                     reference_id INTEGER NOT NULL REFERENCES library_references(id) ON DELETE CASCADE,
