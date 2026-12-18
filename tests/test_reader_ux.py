@@ -7,8 +7,8 @@ from pathlib import Path
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 import pytest
-from PySide6.QtCore import QEvent, QPoint, QPointF, QTimer, Qt
-from PySide6.QtGui import QColor, QImage, QKeyEvent, QMouseEvent, QWheelEvent
+from PySide6.QtCore import QEvent, QEventLoop, QPoint, QPointF, QTimer, Qt
+from PySide6.QtGui import QColor, QImage, QKeyEvent, QMouseEvent, QNativeGestureEvent, QPointingDevice, QWheelEvent
 from PySide6.QtWidgets import QApplication, QInputDialog, QLineEdit
 
 from reference_hub.database import LibraryDatabase
@@ -424,6 +424,23 @@ def test_real_pdf_zoom_controls_and_highlight_alignment(tmp_path, monkeypatch, q
     reset.click()
     wait_for_render(window, qapp, 1)
     assert window.zoom_percent == 100 and window.zoom_combo.currentText() == "100%"
+    viewport = window._reader_area.viewport()
+    local = QPointF(50, 80)
+    pinch = QNativeGestureEvent(
+        Qt.NativeGestureType.ZoomNativeGesture, QPointingDevice.primaryPointingDevice(),
+        2, local, local, QPointF(viewport.mapToGlobal(local.toPoint())), 0.25, QPointF(),
+    )
+    QApplication.sendEvent(viewport, pinch)
+    loop = QEventLoop()
+    QTimer.singleShot(100, loop.quit)
+    loop.exec()
+    wait_for_render(window, qapp, 1)
+    assert window.zoom_percent == 125 and window._reader_image.pixmap().width() == 375
+    assert window._reader_image._page_rect_to_widget(rect).width() == pytest.approx(
+        (rect[2] - rect[0]) * 1.25, abs=1
+    )
+    reset.click()
+    wait_for_render(window, qapp, 1)
     window._set_zoom(120)
     wait_for_render(window, qapp, 1)
     window._close_reader()
@@ -439,5 +456,101 @@ def test_real_pdf_zoom_controls_and_highlight_alignment(tmp_path, monkeypatch, q
     QApplication.sendEvent(viewport, wheel)
     wait_for_render(window, qapp, 1)
     assert window.zoom_percent == 110 and window.zoom_combo.currentText() == "110%"
+    window.close()
+    window._render_pool.waitForDone(5000)
+
+
+def test_native_pinch_wheel_and_buttons_coexist(tmp_path, monkeypatch, qapp):
+    window, _, _, _, _ = make_reader(tmp_path, monkeypatch, qapp, TallFakeDocument())
+    window._set_page(2)
+    wait_for_render(window, qapp, 2)
+    window._set_zoom(150)
+    wait_for_render(window, qapp, 2)
+    area = window._reader_area
+    viewport = area.viewport()
+    area.verticalScrollBar().setValue(250)
+
+    def pinch(widget, value):
+        local = QPointF(120, 150)
+        global_pos = QPointF(widget.mapToGlobal(local.toPoint()))
+        event = QNativeGestureEvent(
+            Qt.NativeGestureType.ZoomNativeGesture, QPointingDevice.primaryPointingDevice(),
+            2, local, local, global_pos, value, QPointF(),
+        )
+        QApplication.sendEvent(widget, event)
+
+    def settle(ms):
+        loop = QEventLoop()
+        QTimer.singleShot(ms, loop.quit)
+        loop.exec()
+
+    pinch(window._reader_image, 0.10)
+    pinch(window._reader_image, 0.10)
+    settle(100)
+    wait_for_render(window, qapp, 2)
+    assert window.zoom_percent == 182
+    pinch(viewport, -0.10)
+    settle(100)
+    wait_for_render(window, qapp, 2)
+    assert window.zoom_percent == 163
+    settle(260)
+
+    def wheel(modifiers, delta):
+        point = QPointF(150, 180)
+        event = QWheelEvent(point, QPointF(viewport.mapToGlobal(point.toPoint())),
+                            QPoint(), QPoint(0, delta), Qt.MouseButton.NoButton,
+                            modifiers, Qt.ScrollPhase.NoScrollPhase, False)
+        QApplication.sendEvent(viewport, event)
+
+    before = area.verticalScrollBar().value()
+    wheel(Qt.KeyboardModifier.NoModifier, -120)
+    qapp.processEvents()
+    assert area.verticalScrollBar().value() > before
+    assert window.zoom_percent == 163
+    label = window._reader_image
+    local = QPointF(200, 400)
+    event = QWheelEvent(local, QPointF(label.mapToGlobal(local.toPoint())), QPoint(), QPoint(0, -120),
+                        Qt.MouseButton.NoButton, Qt.KeyboardModifier.NoModifier,
+                        Qt.ScrollPhase.NoScrollPhase, False)
+    before = area.verticalScrollBar().value()
+    QApplication.sendEvent(label, event)
+    qapp.processEvents()
+    assert area.verticalScrollBar().value() > before
+    smooth = QWheelEvent(
+        QPointF(150, 180), QPointF(viewport.mapToGlobal(QPoint(150, 180))),
+        QPoint(0, -24), QPoint(0, 0), Qt.MouseButton.NoButton,
+        Qt.KeyboardModifier.NoModifier, Qt.ScrollPhase.ScrollUpdate, False,
+    )
+    before = area.verticalScrollBar().value()
+    QApplication.sendEvent(viewport, smooth)
+    qapp.processEvents()
+    assert area.verticalScrollBar().value() > before
+    # Ctrl-wheel keeps the document point under the pointer when the page scrolls.
+    point = QPoint(150, 180)
+    host = area.widget()
+    page_point = host.mapFrom(viewport, point)
+    fraction = (page_point.x() / host.width(), page_point.y() / host.height())
+    wheel(Qt.KeyboardModifier.ControlModifier, 120)
+    wait_for_render(window, qapp, 2)
+    qapp.processEvents()
+    assert window.zoom_percent == 173
+    host = area.widget()
+    restored = host.mapFrom(viewport, point)
+    assert restored.x() / host.width() == pytest.approx(fraction[0], abs=0.01)
+    assert restored.y() / host.height() == pytest.approx(fraction[1], abs=0.01)
+    reset = next(b for b in window._reader_toolbar.findChildren(main_window.QToolButton)
+                 if b.toolTip().startswith("Reset zoom"))
+    reset.click()
+    wait_for_render(window, qapp, 2)
+    assert window.zoom_percent == 100
+    pinch(viewport, 0.1)
+    reset.click()
+    settle(300)
+    assert window.zoom_percent == 100
+    pinch(viewport, 0.1)
+    window._set_page(3)
+    settle(300)
+    wait_for_render(window, qapp, 3)
+    assert window.zoom_percent == 100
     window.close()
     window._render_pool.waitForDone(5000)

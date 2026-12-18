@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 from dataclasses import replace
+import math
 from pathlib import Path
-from PySide6.QtCore import QByteArray, QObject, QEvent, QRunnable, QSize, QThreadPool, QTimer, Qt, Signal
+from PySide6.QtCore import QByteArray, QObject, QEvent, QPointF, QRunnable, QSize, QThreadPool, QTimer, Qt, Signal
 from PySide6.QtGui import QIcon, QImage, QKeySequence, QPixmap, QShortcut, QWheelEvent
 from PySide6.QtWidgets import (
     QAbstractSpinBox,
@@ -331,16 +332,106 @@ READER_ZOOM_STEP = 10
 
 
 class ReaderScrollArea(QScrollArea):
-    """Handle zoom gestures over the viewport as well as over the page image."""
+    """Route reader zoom gestures while leaving ordinary scrolling to Qt."""
 
-    zoomRequested = Signal(int)
+    zoomRequested = Signal(int, object)
+    pinchRequested = Signal(float, object)
 
-    def wheelEvent(self, event: QWheelEvent) -> None:  # noqa: N802
+    def __init__(self, parent=None) -> None:
+        super().__init__(parent)
+        self._last_pinch_scale = 1.0
+        self._page_widgets = ()
+        self.viewport().grabGesture(Qt.GestureType.PinchGesture)
+
+    def watch_page(self, host: QWidget, page: QWidget) -> None:
+        self._page_widgets = (host, page)
+        for widget in (host, page):
+            widget.installEventFilter(self)
+        page.grabGesture(Qt.GestureType.PinchGesture)
+
+    def _handle_gesture(self, widget: QWidget, event) -> bool:
+        if event.type() == QEvent.Type.NativeGesture:
+            if event.gestureType() == Qt.NativeGestureType.ZoomNativeGesture:
+                # Native zoom values describe the fractional change since the last event.
+                factor = 1.0 + event.value()
+                if math.isfinite(factor) and factor > 0:
+                    self.pinchRequested.emit(factor, event.globalPosition())
+                event.accept()
+                return True
+        elif event.type() == QEvent.Type.Gesture:
+            pinch = event.gesture(Qt.GestureType.PinchGesture)
+            if pinch:
+                state = pinch.state()
+                if state == Qt.GestureState.GestureStarted:
+                    self._last_pinch_scale = 1.0
+                total = pinch.totalScaleFactor()
+                if math.isfinite(total) and total > 0:
+                    factor = total / self._last_pinch_scale
+                    self._last_pinch_scale = total
+                    if factor != 1.0:
+                        point = widget.mapToGlobal(pinch.centerPoint().toPoint())
+                        self.pinchRequested.emit(factor, point)
+                if state in (Qt.GestureState.GestureFinished, Qt.GestureState.GestureCanceled):
+                    self._last_pinch_scale = 1.0
+                event.accept(pinch)
+                return True
+        return False
+
+    def viewportEvent(self, event) -> bool:  # noqa: N802
+        if self._handle_gesture(self.viewport(), event):
+            return True
+        return super().viewportEvent(event)
+
+    def event(self, event) -> bool:
+        if self._handle_gesture(self, event):
+            return True
+        return super().event(event)
+
+    def eventFilter(self, watched, event) -> bool:  # noqa: N802
+        if watched in getattr(self, "_page_widgets", ()):
+            if self._handle_gesture(watched, event):
+                return True
+            if event.type() == QEvent.Type.Wheel:
+                if self._zoom_wheel(event):
+                    return True
+                # Route page-local scrolling through the native scroll area.
+                viewport = self.viewport()
+                position = viewport.mapFromGlobal(event.globalPosition().toPoint())
+                forwarded = QWheelEvent(
+                    QPointF(position), event.globalPosition(), event.pixelDelta(), event.angleDelta(),
+                    event.buttons(), event.modifiers(), event.phase(), event.inverted(),
+                    event.source(), event.pointingDevice(),
+                )
+                forwarded.setAccepted(False)
+                QApplication.sendEvent(viewport, forwarded)
+                event.setAccepted(forwarded.isAccepted())
+                return True
+        return super().eventFilter(watched, event)
+
+    def _zoom_wheel(self, event: QWheelEvent) -> bool:
         if event.modifiers() & Qt.KeyboardModifier.ControlModifier:
             delta = event.angleDelta().y()
             if delta:
-                self.zoomRequested.emit(READER_ZOOM_STEP if delta > 0 else -READER_ZOOM_STEP)
+                self.zoomRequested.emit(READER_ZOOM_STEP if delta > 0 else -READER_ZOOM_STEP,
+                                        event.globalPosition())
             event.accept()
+            return True
+        return False
+
+    def wheelEvent(self, event: QWheelEvent) -> None:  # noqa: N802
+        if self._zoom_wheel(event):
+            return
+        pixels = event.pixelDelta()
+        if not pixels.isNull():
+            # Touchpads can provide pixel deltas without wheel angle steps.
+            horizontal, vertical = self.horizontalScrollBar(), self.verticalScrollBar()
+            before = (horizontal.value(), vertical.value())
+            horizontal.setValue(horizontal.value() - pixels.x())
+            vertical.setValue(vertical.value() - pixels.y())
+            if before != (horizontal.value(), vertical.value()):
+                event.accept()
+                return
+            event.ignore()
             return
         super().wheelEvent(event)
 
@@ -441,7 +532,15 @@ class MainWindow(QMainWindow):
         self._render_generation = 0
         self._render_job_active = False
         self._active_render_task: PdfRenderTask | None = None
-        self._zoom_anchor: tuple[float, float] | None = None
+        self._zoom_anchor: tuple[float, float, float, float] | None = None
+        self._pinch_value: float | None = None
+        self._pinch_position = None
+        self._pinch_render_timer = QTimer(self)
+        self._pinch_render_timer.setSingleShot(True)
+        self._pinch_render_timer.timeout.connect(self._apply_pinch_zoom)
+        self._pinch_end_timer = QTimer(self)
+        self._pinch_end_timer.setSingleShot(True)
+        self._pinch_end_timer.timeout.connect(self._end_pinch_zoom)
 
         self.setWindowTitle("Reference Hub")
         self.setMinimumSize(1080, 700)
@@ -1332,7 +1431,10 @@ class MainWindow(QMainWindow):
         reader_content_layout.setContentsMargins(0, 0, 0, 0)
         reader_content_layout.setSpacing(8)
         self._reader_area = ReaderScrollArea()
-        self._reader_area.zoomRequested.connect(lambda delta: self._set_zoom(self.zoom_percent + delta))
+        self._reader_area.zoomRequested.connect(
+            lambda delta, point: self._set_zoom(self.zoom_percent + delta, point)
+        )
+        self._reader_area.pinchRequested.connect(self._queue_pinch_zoom)
         self._reader_area.setWidgetResizable(False)
         self._reader_area.setAlignment(Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignTop)
         self._reader_area.setFrameShape(QFrame.Shape.NoFrame)
@@ -1356,7 +1458,7 @@ class MainWindow(QMainWindow):
         self._reader_image.penStrokeFinished.connect(self._save_pen_stroke)
         self._reader_image.pinPlaced.connect(self._pin_placed)
         self._reader_image.eraseRequested.connect(self._erase_annotations)
-        self._reader_image.zoomRequested.connect(lambda delta: self._set_zoom(self.zoom_percent + delta))
+        self._reader_area.watch_page(page_host, self._reader_image)
         page_layout.addWidget(self._reader_image)
         self._reader_area.setWidget(page_host)
         reader_content_layout.addWidget(self._build_annotation_toolbar())
@@ -2139,7 +2241,7 @@ class MainWindow(QMainWindow):
         self._refresh_current_page_annotations()
         self.statusBar().showMessage("Annotation deleted", 3000)
 
-    def _render_current_page(self) -> None:
+    def _render_current_page(self, *, keep_current: bool = False) -> None:
         if not self.active_document or not self._reader_image:
             return
         self._render_generation += 1
@@ -2151,21 +2253,23 @@ class MainWindow(QMainWindow):
             self.page_input.blockSignals(False)
         if hasattr(self, "progress_label"):
             self.progress_label.setText(f"Rendering page {self.active_page:,}…")
-        self._reader_image.clear()
-        self._reader_image.set_page_geometry(None)
-        self._reader_image.set_annotations([])
-        self._selected_text = ""
-        self._selected_rects = []
-        self._reader_image.setText(f"Rendering page {self.active_page:,}…")
-        self._reader_image.setStyleSheet(
-            "QLabel { color:#aebbd0; background:#111925; border:1px solid #26344a; "
-            "border-radius:12px; font-size:14px; }"
-        )
-        self._reader_image.setFixedSize(520, 140)
-        if self._reader_area:
-            page_host = self._reader_area.widget()
-            if page_host:
-                page_host.adjustSize()
+        pixmap = self._reader_image.pixmap()
+        if not (keep_current and pixmap and not pixmap.isNull()):
+            self._reader_image.clear()
+            self._reader_image.set_page_geometry(None)
+            self._reader_image.set_annotations([])
+            self._selected_text = ""
+            self._selected_rects = []
+            self._reader_image.setText(f"Rendering page {self.active_page:,}…")
+            self._reader_image.setStyleSheet(
+                "QLabel { color:#aebbd0; background:#111925; border:1px solid #26344a; "
+                "border-radius:12px; font-size:14px; }"
+            )
+            self._reader_image.setFixedSize(520, 140)
+            if self._reader_area:
+                page_host = self._reader_area.widget()
+                if page_host:
+                    page_host.adjustSize()
         if self._render_job_active:
             return
         self._start_page_render(generation)
@@ -2265,17 +2369,46 @@ class MainWindow(QMainWindow):
             else:
                 self._reader_area.verticalScrollBar().setValue(0)
 
-    def _set_zoom(self, value: int) -> None:
+    def _set_zoom(self, value: int, position=None, *, from_pinch: bool = False) -> None:
+        if not from_pinch:
+            self._cancel_pinch_zoom()
         target = max(MIN_READER_ZOOM, min(MAX_READER_ZOOM, value))
         if target == self.zoom_percent:
             return
-        self._capture_zoom_anchor()
+        self._capture_zoom_anchor(position)
         self.zoom_percent = target
         if hasattr(self, "zoom_combo"):
             self._sync_zoom_combo()
         if self._fullscreen_zoom_label:
             self._fullscreen_zoom_label.setText(f"{self.zoom_percent}%")
-        self._render_current_page()
+        self._render_current_page(keep_current=True)
+
+    def _queue_pinch_zoom(self, factor: float, position) -> None:
+        if self.current_page != "reader" or not self.active_document:
+            return
+        if not math.isfinite(factor) or factor <= 0:
+            return
+        current = self._pinch_value if self._pinch_value is not None else self.zoom_percent
+        self._pinch_value = max(MIN_READER_ZOOM, min(MAX_READER_ZOOM, current * factor))
+        self._pinch_position = position
+        # Limit expensive PDF renders while retaining fractional gesture changes.
+        if not self._pinch_render_timer.isActive():
+            self._pinch_render_timer.start(70)
+        self._pinch_end_timer.start(250)
+
+    def _apply_pinch_zoom(self) -> None:
+        self._pinch_render_timer.stop()
+        if self._pinch_value is not None:
+            self._set_zoom(round(self._pinch_value), self._pinch_position, from_pinch=True)
+
+    def _end_pinch_zoom(self) -> None:
+        self._apply_pinch_zoom()
+        self._pinch_value = self._pinch_position = None
+
+    def _cancel_pinch_zoom(self) -> None:
+        self._pinch_render_timer.stop()
+        self._pinch_end_timer.stop()
+        self._pinch_value = self._pinch_position = None
 
     def _sync_zoom_combo(self) -> None:
         text = f"{self.zoom_percent}%"
@@ -2293,7 +2426,7 @@ class MainWindow(QMainWindow):
         finally:
             self.zoom_combo.blockSignals(blocked)
 
-    def _capture_zoom_anchor(self) -> None:
+    def _capture_zoom_anchor(self, position=None) -> None:
         if self._zoom_anchor is not None or not self._reader_area or not self._reader_image:
             return
         pixmap = self._reader_image.pixmap()
@@ -2303,25 +2436,34 @@ class MainWindow(QMainWindow):
         host = self._reader_area.widget()
         if not host:
             return
-        center = host.mapFrom(viewport, viewport.rect().center())
+        point = viewport.rect().center()
+        if position is not None:
+            global_point = QPointF(position).toPoint()
+            candidate = viewport.mapFromGlobal(global_point)
+            if viewport.rect().contains(candidate):
+                point = candidate
+        center = host.mapFrom(viewport, point)
         page_width = max(1, host.width())
         page_height = max(1, host.height())
         self._zoom_anchor = (
             min(1.0, max(0.0, center.x() / page_width)),
             min(1.0, max(0.0, center.y() / page_height)),
+            float(point.x()), float(point.y()),
         )
 
     def _restore_zoom_anchor(self) -> None:
         if self._zoom_anchor is None or not self._reader_area:
             return
-        fraction_x, fraction_y = self._zoom_anchor
+        fraction_x, fraction_y, viewport_x, viewport_y = self._zoom_anchor
         host = self._reader_area.widget()
-        viewport = self._reader_area.viewport().size()
+        if not host:
+            self._zoom_anchor = None
+            return
         self._reader_area.horizontalScrollBar().setValue(
-            round(fraction_x * host.width() - viewport.width() / 2)
+            round(fraction_x * host.width() - viewport_x)
         )
         self._reader_area.verticalScrollBar().setValue(
-            round(fraction_y * host.height() - viewport.height() / 2)
+            round(fraction_y * host.height() - viewport_y)
         )
         self._zoom_anchor = None
 
@@ -2346,6 +2488,7 @@ class MainWindow(QMainWindow):
     def _set_page(self, page: int) -> None:
         if not self.active_reference:
             return
+        self._cancel_pinch_zoom()
         self._zoom_anchor = None
         self._search_target = None
         self.active_page = max(1, min(self.page_total, page))
@@ -2416,6 +2559,8 @@ class MainWindow(QMainWindow):
         self._show_page()
 
     def _release_document(self) -> None:
+        self._cancel_pinch_zoom()
+        self._zoom_anchor = None
         try:
             self.reading_tracker.pause()
         except Exception as error:

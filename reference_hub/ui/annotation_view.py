@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections.abc import Iterable
 
 from PySide6.QtCore import QPointF, QRectF, Qt, Signal
-from PySide6.QtGui import QColor, QMouseEvent, QPainter, QPainterPath, QPen, QWheelEvent
+from PySide6.QtGui import QColor, QMouseEvent, QPainter, QPainterPath, QPen
 from PySide6.QtWidgets import QLabel, QToolTip
 
 from reference_hub.services.pdf_service import PageTextGeometry, PdfWord
@@ -29,7 +29,6 @@ class AnnotationPageLabel(QLabel):
     penStrokeFinished = Signal(object)
     pinPlaced = Signal(object)
     eraseRequested = Signal(object)
-    zoomRequested = Signal(int)
 
     def __init__(self, parent=None) -> None:
         super().__init__(parent)
@@ -313,15 +312,6 @@ class AnnotationPageLabel(QLabel):
                                 Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
             painter.drawPath(preview)
         painter.end()
-
-    def wheelEvent(self, event: QWheelEvent) -> None:  # noqa: N802 - Qt override
-        if event.modifiers() & Qt.KeyboardModifier.ControlModifier:
-            delta = event.angleDelta().y()
-            if delta:
-                self.zoomRequested.emit(10 if delta > 0 else -10)
-            event.accept()
-            return
-        super().wheelEvent(event)
 
     def _page_rect_to_widget(self, rect: tuple[float, float, float, float]) -> QRectF:
         pixmap = self.pixmap()
