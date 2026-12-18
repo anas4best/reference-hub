@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 from collections.abc import Iterable
+from collections import OrderedDict
 
-from PySide6.QtCore import QPointF, QRectF, Qt, Signal
-from PySide6.QtGui import QColor, QMouseEvent, QPainter, QPainterPath, QPen
+from PySide6.QtCore import QPointF, QRectF, QSize, Qt, Signal
+from PySide6.QtGui import QColor, QImage, QMouseEvent, QPainter, QPainterPath, QPen, QPixmap
 from PySide6.QtWidgets import QLabel, QToolTip
 
 from reference_hub.services.pdf_service import PageTextGeometry, PdfWord
@@ -41,6 +42,8 @@ class AnnotationPageLabel(QLabel):
         self._text_anchor: int | None = None
         self._annotations: list[object] = []
         self._visible_highlights: list = []
+        self._display_size: QSize | None = None
+        self._detail_tiles: OrderedDict[tuple[int, int, int, int], QPixmap] = OrderedDict()
         self._search_matches: list = []
         self._active_search_match: int | None = None
         self._selection_mode = "text"
@@ -72,6 +75,25 @@ class AnnotationPageLabel(QLabel):
         self._index_text_lines()
         self.clear_selection()
         self.update()
+
+    def set_display_size(self, size: QSize | None) -> None:
+        """Use a virtual page size above normal zoom without allocating a full raster."""
+        self._display_size = size
+        self._detail_tiles.clear()
+        self.update()
+
+    def page_display_size(self) -> QSize:
+        if self._display_size:
+            return self._display_size
+        pixmap = self.pixmap()
+        return pixmap.size() if pixmap else QSize()
+
+    def set_detail_tile(self, rect: tuple[int, int, int, int], image: QImage) -> None:
+        self._detail_tiles[rect] = QPixmap.fromImage(image)
+        self._detail_tiles.move_to_end(rect)
+        while len(self._detail_tiles) > 48:
+            self._detail_tiles.popitem(last=False)
+        self.update(*rect)
 
     def set_annotations(self, annotations: Iterable[object]) -> None:
         self._annotations = list(annotations)
@@ -243,7 +265,21 @@ class AnnotationPageLabel(QLabel):
         event.accept()
 
     def paintEvent(self, event) -> None:  # noqa: N802 - Qt override
-        super().paintEvent(event)
+        if self._display_size and self.pixmap() and not self.pixmap().isNull():
+            painter = QPainter(self)
+            painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
+            target = QRectF(event.rect().intersected(self.rect()))
+            base = self.pixmap()
+            sx, sy = base.width() / self._display_size.width(), base.height() / self._display_size.height()
+            source = QRectF(target.x() * sx, target.y() * sy, target.width() * sx, target.height() * sy)
+            painter.drawPixmap(target, base, source)
+            for rect, tile in self._detail_tiles.items():
+                tile_rect = QRectF(*rect)
+                if tile_rect.intersects(target):
+                    painter.drawPixmap(tile_rect, tile, QRectF(tile.rect()))
+            painter.end()
+        else:
+            super().paintEvent(event)
         if not self.has_page_geometry:
             return
         painter = QPainter(self)
@@ -328,20 +364,20 @@ class AnnotationPageLabel(QLabel):
         painter.end()
 
     def _page_rect_to_widget(self, rect: tuple[float, float, float, float]) -> QRectF:
-        pixmap = self.pixmap()
-        if not pixmap or not self.has_page_geometry:
+        size = self.page_display_size()
+        if size.isEmpty() or not self.has_page_geometry:
             return QRectF()
-        sx = pixmap.width() / self._page_width
-        sy = pixmap.height() / self._page_height
+        sx = size.width() / self._page_width
+        sy = size.height() / self._page_height
         x0, y0, x1, y1 = rect
         return QRectF(x0 * sx, y0 * sy, (x1 - x0) * sx, (y1 - y0) * sy)
 
     def _pixel_rect_to_page(self, rect: QRectF) -> tuple[float, float, float, float]:
-        pixmap = self.pixmap()
-        if not pixmap or not self.has_page_geometry:
+        size = self.page_display_size()
+        if size.isEmpty() or not self.has_page_geometry:
             return (0.0, 0.0, 0.0, 0.0)
-        sx = self._page_width / pixmap.width()
-        sy = self._page_height / pixmap.height()
+        sx = self._page_width / size.width()
+        sy = self._page_height / size.height()
         left = max(0.0, min(self._page_width, rect.left() * sx))
         top = max(0.0, min(self._page_height, rect.top() * sy))
         right = max(0.0, min(self._page_width, rect.right() * sx))
@@ -349,25 +385,25 @@ class AnnotationPageLabel(QLabel):
         return (min(left, right), min(top, bottom), max(left, right), max(top, bottom))
 
     def _pixel_point_to_page(self, point: QPointF) -> tuple[float, float]:
-        pixmap = self.pixmap()
-        if not pixmap or not self.has_page_geometry:
+        size = self.page_display_size()
+        if size.isEmpty() or not self.has_page_geometry:
             return (0.0, 0.0)
-        x = max(0.0, min(self._page_width, point.x() * self._page_width / pixmap.width()))
-        y = max(0.0, min(self._page_height, point.y() * self._page_height / pixmap.height()))
+        x = max(0.0, min(self._page_width, point.x() * self._page_width / size.width()))
+        y = max(0.0, min(self._page_height, point.y() * self._page_height / size.height()))
         return (x, y)
 
     def _page_point_to_widget(self, point: tuple[float, float]) -> QPointF:
-        pixmap = self.pixmap()
-        if not pixmap or not self.has_page_geometry:
+        size = self.page_display_size()
+        if size.isEmpty() or not self.has_page_geometry:
             return QPointF()
-        return QPointF(point[0] * pixmap.width() / self._page_width,
-                       point[1] * pixmap.height() / self._page_height)
+        return QPointF(point[0] * size.width() / self._page_width,
+                       point[1] * size.height() / self._page_height)
 
     def _page_scale(self) -> float:
-        pixmap = self.pixmap()
-        if not pixmap or not self.has_page_geometry:
+        size = self.page_display_size()
+        if size.isEmpty() or not self.has_page_geometry:
             return 1.0
-        return (pixmap.width() / self._page_width + pixmap.height() / self._page_height) / 2
+        return (size.width() / self._page_width + size.height() / self._page_height) / 2
 
     def _drag_pixel_rect(self) -> QRectF | None:
         if self._drag_start is None or self._drag_end is None:

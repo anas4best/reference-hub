@@ -3,6 +3,8 @@ from __future__ import annotations
 import hashlib
 import os
 from pathlib import Path
+import shutil
+from threading import Event
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
@@ -12,7 +14,7 @@ from PySide6.QtGui import QColor, QImage, QKeyEvent, QMouseEvent, QNativeGesture
 from PySide6.QtWidgets import QApplication, QInputDialog, QLineEdit
 
 from reference_hub.database import LibraryDatabase
-from reference_hub.services.pdf_service import PageTextGeometry, PdfWord
+from reference_hub.services.pdf_service import PageTextGeometry, PdfDocument, PdfWord
 from reference_hub.services.pdf_service import fitz
 import reference_hub.ui.main_window as main_window
 
@@ -305,7 +307,8 @@ def test_zoom_wheel_reset_anchor_and_page_shortcuts_skip_text_inputs(
 
     window._set_zoom(500)
     wait_for_render(window, qapp, 2)
-    assert window.zoom_percent == 200
+    assert window.zoom_percent == 500
+    assert window._reader_image.page_display_size().width() == 4000
     window._set_zoom(10)
     wait_for_render(window, qapp, 2)
     assert window.zoom_percent == 60
@@ -554,3 +557,231 @@ def test_native_pinch_wheel_and_buttons_coexist(tmp_path, monkeypatch, qapp):
     assert window.zoom_percent == 100
     window.close()
     window._render_pool.waitForDone(5000)
+
+
+def test_high_zoom_tiles_match_full_resolution_pdf(tmp_path):
+    if fitz is None:
+        pytest.skip("PyMuPDF is required")
+    source = tmp_path / "Rotated study.pdf"
+    with fitz.open() as pdf:
+        page = pdf.new_page(width=240, height=320)
+        page.draw_rect(fitz.Rect(25, 35, 160, 210), color=(0, 0, 1), fill=(0.3, 0.8, 0.5))
+        page.insert_text((40, 80), "State space model", fontsize=14)
+        page.set_rotation(90)
+        pdf.save(str(source))
+    document = PdfDocument(source)
+    try:
+        geometry = document.text_geometry(1)
+        for zoom in (300, 500, 800, 990, 1000):
+            full = document.render(1, zoom)
+            rect = (round(80 * zoom / 100), round(40 * zoom / 100), 250, 210)
+            tiles = list(document.render_tiles(1, zoom, (geometry.width, geometry.height), [rect], Event()))
+            assert len(tiles) == 1
+            assert tiles[0][1] == full.copy(*rect)
+        cancelled = Event()
+        cancelled.set()
+        assert list(document.render_tiles(1, 1000, (geometry.width, geometry.height), [rect], cancelled)) == []
+    finally:
+        document.close()
+
+
+def test_high_zoom_poppler_fallback_tiles(tmp_path, monkeypatch):
+    if fitz is None or not all(shutil.which(tool) for tool in ("pdfinfo", "pdftoppm", "pdftotext")):
+        pytest.skip("PyMuPDF and Poppler tools are required")
+    import reference_hub.services.pdf_service as pdf_service
+
+    source = tmp_path / "Fallback.pdf"
+    with fitz.open() as pdf:
+        page = pdf.new_page(width=240, height=320)
+        page.draw_rect(fitz.Rect(25, 35, 160, 210), fill=(0.3, 0.8, 0.5))
+        page.insert_text((40, 80), "State space model")
+        pdf.save(str(source))
+    monkeypatch.setattr(pdf_service, "fitz", None)
+    document = PdfDocument(source)
+    try:
+        geometry = document.text_geometry(1)
+        scale = document.display_scale((geometry.width, geometry.height))
+        assert scale == pytest.approx(1180 / 320)
+        full = document.render(1, 300)
+        rect = (500, 500, 250, 210)
+        tiles = list(document.render_tiles(1, 300, (geometry.width, geometry.height), [rect], Event()))
+        assert len(tiles) == 1 and tiles[0][1] == full.copy(*rect)
+    finally:
+        document.close()
+
+
+def test_large_page_high_zoom_uses_bounded_overview(tmp_path):
+    if fitz is None:
+        pytest.skip("PyMuPDF is required")
+    source = tmp_path / "Large format.pdf"
+    with fitz.open() as pdf:
+        page = pdf.new_page(width=3000, height=4000)
+        page.insert_text((500, 600), "Large format study", fontsize=40)
+        pdf.save(str(source))
+    document = PdfDocument(source)
+    try:
+        preview = document.render_preview(1)
+        assert 0 < preview.width() * preview.height() <= 4_010_000
+        tiles = list(document.render_tiles(1, 1000, (3000, 4000), [(4096, 5120, 1024, 1024)], Event()))
+        assert tiles[0][1].size().width() == 1024
+        assert tiles[0][1].size().height() == 1024
+    finally:
+        document.close()
+
+
+def test_high_zoom_modes_controls_and_position(tmp_path, monkeypatch, qapp):
+    if fitz is None:
+        pytest.skip("PyMuPDF is required")
+    source = tmp_path / "High zoom.pdf"
+    with fitz.open() as pdf:
+        for number in range(2):
+            page = pdf.new_page(width=240, height=320)
+            page.insert_text((35, 70), f"Study page {number + 1}", fontsize=14)
+        pdf.save(str(source))
+    db_path = tmp_path / "high-zoom.sqlite3"
+    db = LibraryDatabase(db_path)
+    ref = db.add_reference("High zoom", source, db.categories()[0]["id"])
+    monkeypatch.setattr(main_window, "LibraryDatabase", lambda: LibraryDatabase(db_path))
+    window = main_window.MainWindow()
+    window.show()
+
+    def settle(ms=160):
+        loop = QEventLoop()
+        QTimer.singleShot(ms, loop.quit)
+        loop.exec()
+
+    def wait_for_detail():
+        loop = QEventLoop()
+        poll = QTimer()
+        timeout = QTimer()
+        poll.timeout.connect(lambda: loop.quit() if window._reader_image._detail_tiles else None)
+        timeout.setSingleShot(True)
+        timeout.timeout.connect(loop.quit)
+        poll.start(10)
+        timeout.start(8000)
+        loop.exec()
+        poll.stop()
+        timeout.stop()
+        assert window._reader_image._detail_tiles
+
+    def center_fraction():
+        area, label = window._reader_area, window._reader_image
+        viewport = area.viewport()
+        point = label.mapFrom(viewport, viewport.rect().center())
+        size = label.page_display_size()
+        return point.x() / size.width(), point.y() / size.height()
+
+    try:
+        window._open_reference(ref)
+        wait_for_render(window, qapp, 1)
+        word = window._reader_image._words[0]
+        bounds = (word.x0, word.y0, word.x1, word.y1)
+        db.add_annotation(ref, 1, "highlight", selected_text=word.text, color="yellow", positions=[bounds])
+        window._refresh_current_page_annotations()
+        for fullscreen in (False, True):
+            if fullscreen:
+                window._enter_fullscreen()
+                settle()
+            controls = window._fullscreen_control if fullscreen else window._reader_toolbar
+            zoom_out = next(b for b in controls.findChildren(main_window.QToolButton)
+                            if b.toolTip().startswith("Zoom out"))
+            zoom_in = next(b for b in controls.findChildren(main_window.QToolButton)
+                           if b.toolTip().startswith("Zoom in"))
+
+            def wheel(delta):
+                viewport = window._reader_area.viewport()
+                point = QPointF(100, 100)
+                global_point = QPointF(viewport.mapToGlobal(point.toPoint()))
+                event = QWheelEvent(point, global_point, QPoint(), QPoint(0, delta), Qt.MouseButton.NoButton,
+                                    Qt.KeyboardModifier.ControlModifier, Qt.ScrollPhase.NoScrollPhase, False)
+                QApplication.sendEvent(viewport, event)
+
+            def pinch(factor):
+                viewport = window._reader_area.viewport()
+                point = QPointF(100, 100)
+                event = QNativeGestureEvent(Qt.NativeGestureType.ZoomNativeGesture,
+                                            QPointingDevice.primaryPointingDevice(), 2, point, point,
+                                            QPointF(viewport.mapToGlobal(point.toPoint())), factor - 1, QPointF())
+                QApplication.sendEvent(viewport, event)
+                settle(100)
+                wait_for_render(window, qapp, 1)
+
+            for percent in (200, 300, 500, 800, 1000):
+                window._set_zoom(percent)
+                wait_for_render(window, qapp, 1)
+                label = window._reader_image
+                assert label.page_display_size().width() == 240 * percent // 100
+                assert window.zoom_combo.currentText() == f"{percent}%"
+                assert window._fullscreen_zoom_label.text() == f"{percent}%"
+                assert label._page_rect_to_widget(bounds).x() == pytest.approx(bounds[0] * percent / 100)
+                assert label._annotations[0].positions == [bounds]
+                if percent > 200:
+                    assert label.pixmap().width() == 240
+                    wait_for_detail()
+                zoom_out.click()
+                wait_for_render(window, qapp, 1)
+                assert window.zoom_percent == percent - 10
+                zoom_in.click()
+                wait_for_render(window, qapp, 1)
+                assert window.zoom_percent == percent
+                wheel(-120)
+                wait_for_render(window, qapp, 1)
+                assert window.zoom_percent == percent - 10
+                wheel(120)
+                wait_for_render(window, qapp, 1)
+                assert window.zoom_percent == percent
+                pinch(0.99)
+                assert window.zoom_percent == round(percent * 0.99)
+                pinch(1 / 0.99)
+                assert window.zoom_percent == percent
+            zoom_out.click()
+            wait_for_render(window, qapp, 1)
+            assert window.zoom_percent == 990
+            zoom_in.click()
+            wait_for_render(window, qapp, 1)
+            assert window.zoom_percent == 1000
+            zoom_in.click()
+            assert window.zoom_percent == 1000
+            area = window._reader_area
+            viewport = area.viewport()
+            point = QPointF(100, 100)
+            global_point = QPointF(viewport.mapToGlobal(point.toPoint()))
+            wheel = QWheelEvent(point, global_point, QPoint(), QPoint(0, -120), Qt.MouseButton.NoButton,
+                                Qt.KeyboardModifier.ControlModifier, Qt.ScrollPhase.NoScrollPhase, False)
+            QApplication.sendEvent(viewport, wheel)
+            wait_for_render(window, qapp, 1)
+            assert window.zoom_percent == 990
+            pinch = QNativeGestureEvent(Qt.NativeGestureType.ZoomNativeGesture,
+                                        QPointingDevice.primaryPointingDevice(), 2, point, point,
+                                        global_point, 0.01, QPointF())
+            QApplication.sendEvent(viewport, pinch)
+            settle(300)
+            wait_for_render(window, qapp, 1)
+            assert window.zoom_percent == 1000
+            before = area.verticalScrollBar().value()
+            scroll = QWheelEvent(point, global_point, QPoint(0, -24), QPoint(), Qt.MouseButton.NoButton,
+                                 Qt.KeyboardModifier.NoModifier, Qt.ScrollPhase.ScrollUpdate, False)
+            QApplication.sendEvent(viewport, scroll)
+            assert area.verticalScrollBar().value() > before
+
+        area = window._reader_area
+        area.horizontalScrollBar().setValue(area.horizontalScrollBar().maximum() // 2)
+        area.verticalScrollBar().setValue(area.verticalScrollBar().maximum() // 2)
+        settle()
+        for _ in range(3):
+            before = center_fraction()
+            window._exit_fullscreen()
+            settle()
+            assert center_fraction() == pytest.approx(before, abs=0.002)
+            assert window.zoom_percent == 1000 and window.active_page == 1
+            before = center_fraction()
+            window._enter_fullscreen()
+            settle()
+            assert center_fraction() == pytest.approx(before, abs=0.002)
+            assert window.zoom_percent == 1000 and window.active_page == 1
+        window._set_page(2)
+        wait_for_render(window, qapp, 2)
+        assert window.zoom_percent == 1000 and db.get_reference(ref).last_page == 2
+    finally:
+        window.close()
+        window._render_pool.waitForDone(8000)

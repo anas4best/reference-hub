@@ -5,7 +5,8 @@ from __future__ import annotations
 from dataclasses import replace
 import math
 from pathlib import Path
-from PySide6.QtCore import QByteArray, QObject, QEvent, QPointF, QRunnable, QSize, QThreadPool, QTimer, Qt, Signal
+from threading import Event
+from PySide6.QtCore import QByteArray, QObject, QEvent, QPoint, QPointF, QRect, QRunnable, QSize, QThreadPool, QTimer, Qt, Signal
 from PySide6.QtGui import QIcon, QImage, QKeySequence, QPixmap, QShortcut, QWheelEvent
 from PySide6.QtWidgets import (
     QAbstractSpinBox,
@@ -328,7 +329,10 @@ class ReferenceDialog(QDialog):
 
 
 MIN_READER_ZOOM = 60
-MAX_READER_ZOOM = 200
+MAX_READER_ZOOM = 1000
+DETAIL_ZOOM_THRESHOLD = 200
+DETAIL_TILE_SIZE = 1024
+READER_ZOOM_PRESETS = (60, 75, 90, 100, 110, 125, 150, 175, 200, 300, 500, 800, 1000)
 READER_ZOOM_STEP = 10
 
 
@@ -337,6 +341,7 @@ class ReaderScrollArea(QScrollArea):
 
     zoomRequested = Signal(int, object)
     pinchRequested = Signal(float, object)
+    viewChanged = Signal()
 
     def __init__(self, parent=None) -> None:
         super().__init__(parent)
@@ -349,6 +354,10 @@ class ReaderScrollArea(QScrollArea):
         for widget in (host, page):
             widget.installEventFilter(self)
         page.grabGesture(Qt.GestureType.PinchGesture)
+
+    def resizeEvent(self, event) -> None:  # noqa: N802
+        super().resizeEvent(event)
+        self.viewChanged.emit()
 
     def _handle_gesture(self, widget: QWidget, event) -> bool:
         if event.type() == QEvent.Type.NativeGesture:
@@ -455,7 +464,12 @@ class PdfRenderTask(QRunnable):
         geometry = None
         geometry_error = None
         try:
-            image = self.document.render(self.page, self.zoom)
+            preview = getattr(self.document, "render_preview", None)
+            if self.zoom > DETAIL_ZOOM_THRESHOLD and callable(preview):
+                image = preview(self.page)
+            else:
+                preview_zoom = 100 if self.zoom > DETAIL_ZOOM_THRESHOLD else self.zoom
+                image = self.document.render(self.page, preview_zoom)
             geometry_loader = getattr(self.document, "text_geometry", None)
             if callable(geometry_loader):
                 try:
@@ -471,6 +485,36 @@ class PdfRenderTask(QRunnable):
             self.signals.finished.emit(
                 self.generation, self.page, self.zoom, None, geometry, geometry_error, error
             )
+
+
+class DetailRenderSignals(QObject):
+    tile = Signal(int, object, object)
+    failed = Signal(int, str)
+
+
+class DetailRenderTask(QRunnable):
+    def __init__(self, document, page, zoom, page_size, rectangles, generation, cancelled):
+        super().__init__()
+        self.document = document
+        self.page = page
+        self.zoom = zoom
+        self.page_size = page_size
+        self.rectangles = rectangles
+        self.generation = generation
+        self.cancelled = cancelled
+        self.signals = DetailRenderSignals()
+
+    def run(self) -> None:
+        try:
+            for rect, image in self.document.render_tiles(
+                self.page, self.zoom, self.page_size, self.rectangles, self.cancelled
+            ):
+                if self.cancelled.is_set():
+                    return
+                self.signals.tile.emit(self.generation, rect, image)
+        except Exception as error:
+            if not self.cancelled.is_set():
+                self.signals.failed.emit(self.generation, str(error))
 
 
 class MainWindow(QMainWindow):
@@ -533,6 +577,17 @@ class MainWindow(QMainWindow):
         self._render_generation = 0
         self._render_job_active = False
         self._active_render_task: PdfRenderTask | None = None
+        # Serialize MuPDF work with the page renderer.
+        self._detail_pool = self._render_pool
+        self._detail_generation = 0
+        self._detail_cancel = Event()
+        self._detail_timer = QTimer(self)
+        self._detail_timer.setSingleShot(True)
+        self._detail_timer.timeout.connect(self._render_visible_details)
+        self._displayed_zoom = 0
+        self._displayed_page = 0
+        self._mode_anchor = None
+        self._mode_transition = 0
         self._zoom_anchor: tuple[float, float, float, float] | None = None
         self._pinch_value: float | None = None
         self._pinch_position = None
@@ -1330,7 +1385,7 @@ class MainWindow(QMainWindow):
         zoom_out.clicked.connect(lambda: self._set_zoom(self.zoom_percent - READER_ZOOM_STEP))
         tools.addWidget(zoom_out)
         self.zoom_combo = QComboBox()
-        self.zoom_combo.addItems(["60%", "75%", "90%", "100%", "110%", "125%", "150%", "175%", "200%"])
+        self.zoom_combo.addItems([f"{value}%" for value in READER_ZOOM_PRESETS])
         self.zoom_combo.setFixedWidth(98)
         self.zoom_combo.setAccessibleName("Zoom percentage")
         self._sync_zoom_combo()
@@ -1436,6 +1491,9 @@ class MainWindow(QMainWindow):
             lambda delta, point: self._set_zoom(self.zoom_percent + delta, point)
         )
         self._reader_area.pinchRequested.connect(self._queue_pinch_zoom)
+        self._reader_area.viewChanged.connect(self._schedule_detail_render)
+        self._reader_area.horizontalScrollBar().valueChanged.connect(self._schedule_detail_render)
+        self._reader_area.verticalScrollBar().valueChanged.connect(self._schedule_detail_render)
         self._reader_area.setWidgetResizable(False)
         self._reader_area.setAlignment(Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignTop)
         self._reader_area.setFrameShape(QFrame.Shape.NoFrame)
@@ -2267,6 +2325,7 @@ class MainWindow(QMainWindow):
     def _render_current_page(self, *, keep_current: bool = False) -> None:
         if not self.active_document or not self._reader_image:
             return
+        self._cancel_detail_render()
         self._render_generation += 1
         generation = self._render_generation
         if hasattr(self, "page_input"):
@@ -2279,6 +2338,7 @@ class MainWindow(QMainWindow):
         pixmap = self._reader_image.pixmap()
         if not (keep_current and pixmap and not pixmap.isNull()):
             self._reader_image.clear()
+            self._reader_image.set_display_size(None)
             self._reader_image.set_page_geometry(None)
             self._reader_image.set_annotations([])
             self._selected_text = ""
@@ -2351,7 +2411,25 @@ class MainWindow(QMainWindow):
         self._reader_image.setStyleSheet("background:#ffffff;border:0;")
         self._reader_image.setText("")
         self._reader_image.setPixmap(pixmap)
-        self._reader_image.setFixedSize(pixmap.size())
+        display_size = None
+        if zoom > DETAIL_ZOOM_THRESHOLD:
+            width = geometry.width if isinstance(geometry, PageTextGeometry) else pixmap.width()
+            height = geometry.height if isinstance(geometry, PageTextGeometry) else pixmap.height()
+            scale_loader = getattr(self.active_document, "display_scale", None)
+            scale = scale_loader((width, height)) if callable(scale_loader) and isinstance(
+                geometry, PageTextGeometry
+            ) else 1.0
+            display_width = math.ceil(width * zoom / 100 * scale)
+            display_height = math.ceil(height * zoom / 100 * scale)
+            if display_width > 16777215 or display_height > 16777215:
+                self._reader_image.clear()
+                self._reader_image.setText("This page is too large to display at this zoom.")
+                self._zoom_anchor = None
+                return
+            display_size = QSize(display_width, display_height)
+        self._reader_image.set_display_size(display_size)
+        self._reader_image.setFixedSize(display_size or pixmap.size())
+        self._displayed_zoom, self._displayed_page = zoom, page
         self._reader_image.set_page_geometry(
             geometry if isinstance(geometry, PageTextGeometry) else None
         )
@@ -2391,6 +2469,57 @@ class MainWindow(QMainWindow):
                 QTimer.singleShot(0, self._restore_zoom_anchor)
             else:
                 self._reader_area.verticalScrollBar().setValue(0)
+        self._schedule_detail_render()
+
+    def _cancel_detail_render(self) -> None:
+        self._detail_generation += 1
+        self._detail_cancel.set()
+        self._detail_timer.stop()
+
+    def _schedule_detail_render(self, *args) -> None:
+        if (not self._reader_image or not self._reader_area or not self.active_document
+                or self.zoom_percent <= DETAIL_ZOOM_THRESHOLD
+                or self._displayed_zoom != self.zoom_percent or self._displayed_page != self.active_page):
+            return
+        self._cancel_detail_render()
+        self._detail_timer.start(60)
+
+    def _render_visible_details(self) -> None:
+        label, area, document = self._reader_image, self._reader_area, self.active_document
+        if (not label or not area or not document or not label.has_page_geometry
+                or self._displayed_zoom != self.zoom_percent or self._displayed_page != self.active_page
+                or not callable(getattr(document, "render_tiles", None))):
+            return
+        viewport = area.viewport()
+        visible = QRect(label.mapFrom(viewport, QPoint(0, 0)), viewport.size()).intersected(label.rect())
+        if visible.isEmpty():
+            return
+        size = label.page_display_size()
+        rectangles = []
+        for y in range(visible.top() // DETAIL_TILE_SIZE * DETAIL_TILE_SIZE, visible.bottom() + 1, DETAIL_TILE_SIZE):
+            for x in range(visible.left() // DETAIL_TILE_SIZE * DETAIL_TILE_SIZE, visible.right() + 1, DETAIL_TILE_SIZE):
+                rect = (x, y, min(DETAIL_TILE_SIZE, size.width() - x), min(DETAIL_TILE_SIZE, size.height() - y))
+                if rect not in label._detail_tiles:
+                    rectangles.append(rect)
+                else:
+                    label._detail_tiles.move_to_end(rect)
+        if not rectangles:
+            return
+        self._detail_cancel = Event()
+        task = DetailRenderTask(document, self.active_page, self.zoom_percent,
+                                (label._page_width, label._page_height), rectangles,
+                                self._detail_generation, self._detail_cancel)
+        task.signals.tile.connect(self._on_detail_tile)
+        task.signals.failed.connect(self._on_detail_failed)
+        self._detail_pool.start(task)
+
+    def _on_detail_tile(self, generation: int, rect, image) -> None:
+        if generation == self._detail_generation and self._reader_image and not image.isNull():
+            self._reader_image.set_detail_tile(rect, image)
+
+    def _on_detail_failed(self, generation: int, message: str) -> None:
+        if generation == self._detail_generation:
+            self.statusBar().showMessage(f"High-resolution page detail couldn't be rendered: {message}", 8000)
 
     def _set_zoom(self, value: int, position=None, *, from_pinch: bool = False) -> None:
         if not from_pinch:
@@ -2398,6 +2527,9 @@ class MainWindow(QMainWindow):
         target = max(MIN_READER_ZOOM, min(MAX_READER_ZOOM, value))
         if target == self.zoom_percent:
             return
+        if self._mode_anchor:
+            self._restore_mode_anchor(self._mode_transition, finish=True)
+            self._mode_transition += 1
         self._capture_zoom_anchor(position)
         self.zoom_percent = target
         if hasattr(self, "zoom_combo"):
@@ -2437,6 +2569,11 @@ class MainWindow(QMainWindow):
         text = f"{self.zoom_percent}%"
         blocked = self.zoom_combo.blockSignals(True)
         try:
+            # Keep only the presets and the current custom value during gestures.
+            presets = {f"{value}%" for value in READER_ZOOM_PRESETS}
+            for i in range(self.zoom_combo.count() - 1, -1, -1):
+                if self.zoom_combo.itemText(i) not in presets and self.zoom_combo.itemText(i) != text:
+                    self.zoom_combo.removeItem(i)
             index = self.zoom_combo.findText(text)
             if index < 0:
                 index = self.zoom_combo.count()
@@ -2509,6 +2646,8 @@ class MainWindow(QMainWindow):
             self._set_page(self.page_input.value())
 
     def _set_page(self, page: int) -> None:
+        self._mode_transition += 1
+        self._mode_anchor = None
         if not self.active_reference:
             return
         self._cancel_pinch_zoom()
@@ -2583,6 +2722,9 @@ class MainWindow(QMainWindow):
 
     def _release_document(self) -> None:
         self._cancel_pinch_zoom()
+        self._cancel_detail_render()
+        self._mode_transition += 1
+        self._mode_anchor = None
         self._zoom_anchor = None
         try:
             self.reading_tracker.pause()
@@ -2616,6 +2758,7 @@ class MainWindow(QMainWindow):
     def _enter_fullscreen(self) -> None:
         if self._fullscreen_active or self.current_page != "reader" or not self.active_document:
             return
+        self._capture_mode_anchor()
         self._fullscreen_was_maximized = self.isMaximized()
         self._fullscreen_active = True
         self._sidebar.hide()
@@ -2630,6 +2773,7 @@ class MainWindow(QMainWindow):
         if self._fullscreen_zoom_label:
             self._fullscreen_zoom_label.setText(f"{self.zoom_percent}%")
         self.showFullScreen()
+        self._queue_mode_restore()
 
     def _toggle_fullscreen(self) -> None:
         if self._fullscreen_active:
@@ -2640,6 +2784,7 @@ class MainWindow(QMainWindow):
     def _exit_fullscreen(self) -> None:
         if not self._fullscreen_active:
             return
+        self._capture_mode_anchor()
         self._fullscreen_active = False
         if self._fullscreen_control:
             self._fullscreen_control.hide()
@@ -2654,6 +2799,42 @@ class MainWindow(QMainWindow):
             self.showMaximized()
         else:
             self.showNormal()
+        self._queue_mode_restore()
+
+    def _capture_mode_anchor(self) -> None:
+        self._mode_transition += 1
+        self._mode_anchor = None
+        area, label = self._reader_area, self._reader_image
+        if not area or not label or not label.has_page_geometry:
+            return
+        viewport = area.viewport()
+        point = label.mapFrom(viewport, viewport.rect().center())
+        size = label.page_display_size()
+        if not size.isEmpty():
+            self._mode_anchor = (label, min(1.0, max(0.0, point.x() / size.width())),
+                                 min(1.0, max(0.0, point.y() / size.height())))
+
+    def _queue_mode_restore(self) -> None:
+        transition = self._mode_transition
+        QTimer.singleShot(0, lambda: self._restore_mode_anchor(transition))
+        QTimer.singleShot(120, lambda: self._restore_mode_anchor(transition, finish=True))
+
+    def _restore_mode_anchor(self, transition: int, finish: bool = False) -> None:
+        if transition != self._mode_transition or not self._mode_anchor:
+            return
+        label, fraction_x, fraction_y = self._mode_anchor
+        area = self._reader_area
+        if area and label is self._reader_image:
+            viewport = area.viewport()
+            size = label.page_display_size()
+            point = label.mapTo(viewport, QPoint(round(fraction_x * size.width()),
+                                                 round(fraction_y * size.height())))
+            center = viewport.rect().center()
+            horizontal, vertical = area.horizontalScrollBar(), area.verticalScrollBar()
+            horizontal.setValue(horizontal.value() + point.x() - center.x())
+            vertical.setValue(vertical.value() + point.y() - center.y())
+        if finish:
+            self._mode_anchor = None
 
     def keyPressEvent(self, event) -> None:  # noqa: N802 - Qt override
         super().keyPressEvent(event)

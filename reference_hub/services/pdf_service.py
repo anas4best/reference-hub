@@ -48,6 +48,19 @@ class PageTextGeometry:
     words: tuple[PdfWord, ...]
 
 
+def _pixmap_image(pixmap) -> QImage:
+    if pixmap.width <= 0 or pixmap.height <= 0 or pixmap.stride < pixmap.width * 3:
+        raise PdfError("The PDF renderer returned invalid page dimensions.")
+    samples = pixmap.samples
+    if len(samples) < pixmap.stride * pixmap.height:
+        raise PdfError("The PDF renderer returned incomplete page image data.")
+    image = QImage(samples, pixmap.width, pixmap.height, pixmap.stride,
+                   QImage.Format.Format_RGB888).copy().convertToFormat(QImage.Format.Format_RGB32)
+    if image.isNull():
+        raise PdfError("Qt couldn't prepare the rendered PDF page for display.")
+    return image
+
+
 def _xml10_text(value: str) -> str:
     """Drop PDF text control characters that Poppler can emit into its XML."""
     return "".join(
@@ -138,7 +151,7 @@ class PdfDocument:
         if self._closed:
             raise PdfError("This PDF is no longer open. Reopen the reference and try again.")
         page_index = max(0, min(self.page_count - 1, page_number - 1))
-        zoom = max(40, min(250, zoom_percent)) / 100
+        zoom = max(1, min(1000, zoom_percent)) / 100
         if not self._uses_fitz:
             maximum_dimension = max(700, int(1180 * zoom))
             with tempfile.TemporaryDirectory(prefix="reference-hub-") as temp_dir:
@@ -179,30 +192,15 @@ class PdfDocument:
             ):
                 raise PdfError("This PDF is password-protected. The password was not accepted.")
             page = document.load_page(page_index)
+            if zoom_percent > 200 and page.rect.width * page.rect.height * zoom * zoom > 16_000_000:
+                raise PdfError("This page needs tiled rendering at the requested zoom.")
             pixmap = page.get_pixmap(
                 matrix=fitz.Matrix(zoom, zoom),
                 colorspace=fitz.csRGB,
                 alpha=False,
                 annots=True,
             )
-            if pixmap.width <= 0 or pixmap.height <= 0 or pixmap.stride < pixmap.width * 3:
-                raise PdfError("The PDF renderer returned invalid page dimensions.")
-            samples = pixmap.samples
-            if len(samples) < pixmap.stride * pixmap.height:
-                raise PdfError("The PDF renderer returned incomplete page image data.")
-            image = QImage(
-                samples,
-                pixmap.width,
-                pixmap.height,
-                pixmap.stride,
-                QImage.Format.Format_RGB888,
-            ).copy()
-            if image.isNull():
-                raise PdfError("Qt couldn't convert the rendered PDF page into an image.")
-            image = image.convertToFormat(QImage.Format.Format_RGB32)
-            if image.isNull():
-                raise PdfError("Qt couldn't prepare the rendered PDF page for display.")
-            return image
+            return _pixmap_image(pixmap)
         except PdfError:
             raise
         except Exception as error:
@@ -210,6 +208,73 @@ class PdfDocument:
         finally:
             if document is not None:
                 document.close()
+
+    def render_preview(self, page_number: int) -> QImage:
+        """Bound the overview raster used behind high-resolution tiles."""
+        if self._closed:
+            raise PdfError("This PDF is no longer open. Reopen the reference and try again.")
+        if not self._uses_fitz:
+            return self.render(page_number, 100)
+        with fitz.open(str(self._path)) as document:
+            if document.needs_pass and (
+                not self._password or not document.authenticate(self._password)
+            ):
+                raise PdfError("This PDF is password-protected.")
+            page = document.load_page(max(0, min(self.page_count - 1, page_number - 1)))
+            area = page.rect.width * page.rect.height
+            scale = min(1.0, (4_000_000 / max(1, area)) ** 0.5)
+            return _pixmap_image(page.get_pixmap(matrix=fitz.Matrix(scale, scale),
+                                                 colorspace=fitz.csRGB, alpha=False, annots=True))
+
+    def render_tiles(self, page_number: int, zoom_percent: int, page_size: tuple[float, float],
+                     rectangles: list[tuple[int, int, int, int]], cancelled):
+        """Yield bounded, full-resolution page tiles in display pixels."""
+        if self._closed:
+            return
+        scale = max(40, min(1000, zoom_percent)) / 100
+        if self._uses_fitz:
+            with fitz.open(str(self._path)) as document:
+                if document.needs_pass and (
+                    not self._password or not document.authenticate(self._password)
+                ):
+                    raise PdfError("This PDF is password-protected.")
+                page = document.load_page(max(0, min(self.page_count - 1, page_number - 1)))
+                for x, y, width, height in rectangles:
+                    if cancelled.is_set():
+                        return
+                    clip = fitz.Rect(x / scale, y / scale, (x + width) / scale, (y + height) / scale)
+                    pixmap = page.get_pixmap(matrix=fitz.Matrix(scale, scale), clip=clip,
+                                             colorspace=fitz.csRGB, alpha=False, annots=True)
+                    image = _pixmap_image(pixmap)
+                    # MuPDF rounds clip bounds outward in device coordinates.
+                    yield (x, y, width, height), image.copy(x - pixmap.x, y - pixmap.y, width, height)
+            return
+        page_width, page_height = page_size
+        scale *= self.display_scale(page_size)
+        for x, y, width, height in rectangles:
+            if cancelled.is_set():
+                return
+            with tempfile.TemporaryDirectory(prefix="reference-hub-tile-") as directory:
+                prefix = Path(directory) / "tile"
+                args = [self._pdftoppm, "-f", str(page_number), "-l", str(page_number),
+                        "-singlefile", "-png", "-scale-to-x", str(round(page_width * scale)),
+                        "-scale-to-y", str(round(page_height * scale)),
+                        "-x", str(x), "-y", str(y), "-W", str(width), "-H", str(height)]
+                if self._password:
+                    args.extend(["-upw", self._password])
+                result = _run_poppler([*args, str(self._path), str(prefix)], 60)
+                if result.returncode:
+                    raise PdfError((result.stderr or result.stdout).strip() or "Tile rendering failed.")
+                image = QImage(str(prefix.with_suffix(".png")))
+                if image.isNull():
+                    raise PdfError("The PDF renderer returned an empty tile.")
+                yield (x, y, width, height), image
+
+    def display_scale(self, page_size: tuple[float, float]) -> float:
+        """Match the fallback renderer's 100% page sizing."""
+        if self._uses_fitz:
+            return 1.0
+        return 1180 / max(1.0, *page_size)
 
     def text_geometry(self, page_number: int) -> PageTextGeometry:
         """Return selectable word boxes in page points without changing the source PDF."""
