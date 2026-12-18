@@ -102,7 +102,7 @@ APP_STYLE = """
 QMainWindow, QWidget {
     background: #0b1019;
     color: #edf2fa;
-    font-family: "Inter", "Noto Sans", "Ubuntu", sans-serif;
+    font-family: "Inter", "Noto Sans", "Ubuntu", "Segoe UI", sans-serif;
     font-size: 13px;
 }
 QFrame#sidebar { background: #0e1521; border-right: 1px solid #202b3b; }

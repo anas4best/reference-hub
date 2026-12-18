@@ -13,6 +13,7 @@ import tempfile
 import uuid
 
 from reference_hub.database import LibraryDatabase, utc_now
+from reference_hub.storage import backup_database_file
 
 
 class NoteConflict(Exception):
@@ -61,6 +62,7 @@ class NoteStore:
         self.db = database
         self.root = database.path.parent / "Notes"
         self.migration_errors: list[str] = []
+        self._migration_backup_ready = False
         self._migrate_legacy_notes()
 
     def _migrate_legacy_notes(self) -> None:
@@ -77,6 +79,9 @@ class NoteStore:
     def _migrate_note(self, note_id: str) -> None:
         # Copy first, then update the mapping. Keep the original as a recovery copy.
         # Exclusive creation also protects any unrelated .txt file at the destination.
+        if not self._migration_backup_ready:
+            backup_database_file(self.db.path)
+            self._migration_backup_ready = True
         with self.db._connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
             row = conn.execute("SELECT relative_path FROM personal_notes WHERE id = ?", (note_id,)).fetchone()

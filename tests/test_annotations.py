@@ -125,7 +125,7 @@ def wait_for_render(window: main_window.MainWindow, app: QApplication, expected_
 def test_poppler_page_geometry_and_image_rendering_for_real_local_pdf(tmp_path: Path) -> None:
     if not engine_available():
         pytest.skip("PDF rendering needs PyMuPDF or Poppler")
-    source = make_pdf(tmp_path / "Engineering books" / "Flight : Theory – sample.pdf")
+    source = make_pdf(tmp_path / "Engineering books" / "Flight – Theory sample.pdf")
     original_digest = hashlib.sha256(source.read_bytes()).hexdigest()
     document = PdfDocument(source)
     try:

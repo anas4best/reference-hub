@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 import sys
+import sqlite3
 
-from PySide6.QtWidgets import QApplication
+from PySide6.QtWidgets import QApplication, QMessageBox
 
 from reference_hub.app_icon import APP_ID, application_icon, set_windows_app_id
 from reference_hub.ui.main_window import MainWindow
@@ -24,7 +25,12 @@ def main() -> int:
     app.setWindowIcon(application_icon())
     app.setStyle("Fusion")
 
-    window = MainWindow()
+    try:
+        window = MainWindow()
+    except (OSError, sqlite3.Error) as error:
+        QMessageBox.critical(None, "Reference Hub couldn't open its data",
+                             f"Your data couldn't be opened or safely migrated.\n\n{error}")
+        return 1
     window.show()
     return app.exec()
 

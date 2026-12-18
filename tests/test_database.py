@@ -50,7 +50,7 @@ def test_progress_is_independent_and_survives_database_reopen(tmp_path: Path) ->
 def test_duplicate_pdf_path_is_rejected_without_creating_another_entry(tmp_path: Path) -> None:
     database = LibraryDatabase(tmp_path / "library.sqlite3")
     category_id = database.categories()[0]["id"]
-    path = write_pdf(tmp_path / "Books with spaces" / "Flight : Theory.pdf")
+    path = write_pdf(tmp_path / "Books with spaces" / "Flight – Theory.pdf")
     first = database.add_reference("Flight Theory", path, category_id)
 
     with pytest.raises(ValueError, match="already in your library"):

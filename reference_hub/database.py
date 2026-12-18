@@ -2,15 +2,17 @@
 
 from __future__ import annotations
 
-import os
 import json
 import math
+import os
 import sqlite3
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterator
+
+from reference_hub.storage import app_data_dir, backup_database_file, prepare_app_data_dir
 
 
 DEFAULT_CATEGORIES = (
@@ -25,13 +27,6 @@ ANNOTATION_KINDS = frozenset(
     {"highlight", "text_note", "page_note", "area_note", "underline", "pen", "pin_note"}
 )
 ANNOTATION_COLORS = frozenset({"yellow", "green", "blue"})
-
-
-def app_data_dir() -> Path:
-    """Return a writable, per-user application data directory."""
-    xdg_home = os.environ.get("XDG_DATA_HOME")
-    base = Path(xdg_home).expanduser() if xdg_home else Path.home() / ".local" / "share"
-    return base / "Reference Hub"
 
 
 def utc_now() -> str:
@@ -73,7 +68,7 @@ class LibraryDatabase:
     """Small SQLite repository; all page numbers are stored 1-based."""
 
     def __init__(self, path: Path | None = None) -> None:
-        self.path = path or (app_data_dir() / "reference_hub.sqlite3")
+        self.path = path or (prepare_app_data_dir() / "reference_hub.sqlite3")
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self._initialize()
 
@@ -92,6 +87,17 @@ class LibraryDatabase:
             connection.close()
 
     def _initialize(self) -> None:
+        if self.path.is_file() and self.path.stat().st_size:
+            with self._connect() as connection:
+                tables = {row["name"]: row["sql"] or "" for row in connection.execute(
+                    "SELECT name, sql FROM sqlite_master WHERE type = 'table'"
+                )}
+            required = {"categories", "library_references", "reading_progress", "bookmarks", "annotations",
+                        "reading_sessions", "session_pages", "reading_activity", "reading_goals",
+                        "reading_completions", "reference_page_counts", "personal_notes", "workspace_settings"}
+            annotations = tables.get("annotations", "")
+            if tables and (not required.issubset(tables) or "'pen'" not in annotations or "stroke_json" not in annotations):
+                backup_database_file(self.path)
         with self._connect() as connection:
             connection.executescript(
                 """
@@ -302,6 +308,11 @@ class LibraryDatabase:
             existing = connection.execute(
                 "SELECT title FROM library_references WHERE file_path = ?", (path,)
             ).fetchone()
+            if not existing and os.name == "nt":
+                # Windows paths are normally case-insensitive, including non-ASCII names.
+                existing = next((row for row in connection.execute(
+                    "SELECT title, file_path FROM library_references"
+                ) if os.path.normcase(row["file_path"]) == os.path.normcase(path)), None)
             if existing:
                 raise ValueError(f"This PDF is already in your library as “{existing['title']}”.")
             cursor = connection.execute(

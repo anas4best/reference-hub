@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+import os
 import shutil
 import subprocess
 import tempfile
@@ -13,9 +14,16 @@ from pathlib import Path
 from PySide6.QtGui import QImage
 
 try:
-    import fitz  # type: ignore[import-not-found]
+    import pymupdf as fitz  # type: ignore[import-not-found]
 except ImportError:  # Shown in-app as an actionable dependency message.
     fitz = None  # type: ignore[assignment]
+
+
+def _run_poppler(args: list[str], timeout: int) -> subprocess.CompletedProcess:
+    # Avoid a console window per page when launched with pythonw on Windows.
+    flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
+    return subprocess.run(args, capture_output=True, encoding="utf-8", errors="replace",
+                          timeout=timeout, check=False, creationflags=flags)
 
 
 class PdfError(Exception):
@@ -99,7 +107,7 @@ class PdfDocument:
                 args.extend(["-upw", password])
             args.append(str(path))
             try:
-                result = subprocess.run(args, capture_output=True, text=True, timeout=25, check=False)
+                result = _run_poppler(args, 25)
             except (OSError, subprocess.TimeoutExpired) as error:
                 raise PdfError(f"Reference Hub couldn't inspect this PDF.\n\n{error}") from error
             if result.returncode != 0:
@@ -150,7 +158,7 @@ class PdfDocument:
                     args.extend(["-upw", self._password])
                 args.extend([str(self._path), str(prefix)])
                 try:
-                    result = subprocess.run(args, capture_output=True, text=True, timeout=60, check=False)
+                    result = _run_poppler(args, 60)
                 except (OSError, subprocess.TimeoutExpired) as error:
                     raise PdfError(f"Reference Hub couldn't render this page.\n\n{error}") from error
                 if result.returncode != 0:
@@ -257,7 +265,7 @@ class PdfDocument:
             args.extend(["-upw", self._password])
         args.extend([str(self._path), "-"])
         try:
-            result = subprocess.run(args, capture_output=True, text=True, timeout=25, check=False)
+            result = _run_poppler(args, 25)
         except (OSError, subprocess.TimeoutExpired) as error:
             raise PdfError(f"Text selection isn't available on this page.\n\n{error}") from error
         if result.returncode != 0:
