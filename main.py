@@ -6,14 +6,18 @@ import sys
 
 from PySide6.QtWidgets import QApplication
 
+from reference_hub.app_icon import APP_ID, application_icon, set_windows_app_id
 from reference_hub.ui.main_window import MainWindow
 
 
 def main() -> int:
+    set_windows_app_id()
     app = QApplication(sys.argv)
     app.setApplicationName("Reference Hub")
     app.setOrganizationName("Reference Hub")
     app.setApplicationDisplayName("Reference Hub")
+    app.setDesktopFileName(APP_ID)
+    app.setWindowIcon(application_icon())
     app.setStyle("Fusion")
 
     window = MainWindow()

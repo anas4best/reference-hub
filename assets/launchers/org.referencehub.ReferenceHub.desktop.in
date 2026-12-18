@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Reference Hub
+Comment=Read and organize engineering PDF references
+Exec=@EXEC@
+Icon=org.referencehub.ReferenceHub
+Terminal=false
+Categories=Education;
+StartupNotify=true
+StartupWMClass=Reference Hub

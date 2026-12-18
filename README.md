@@ -44,6 +44,38 @@ Password-protected PDFs prompt for a password when opened. Encrypted documents t
 
 If installing PyMuPDF is unavailable on your network, install Poppler on Ubuntu with `sudo apt install poppler-utils`; Reference Hub will use it automatically.
 
+## Application icon and launchers
+
+The supplied artwork is preserved in `assets/icons/reference-hub-master.png`. The application uses the generated PNG sizes for Qt and Linux. Windows `.ico` and macOS `.icns` files are also included in `assets/icons/` for distribution.
+
+On Linux, install the per-user application menu launcher and matching hicolor icons from the project directory with the environment activated.
+
+```bash
+python scripts/install_linux_desktop.py
+```
+
+The launcher points to this checkout and Python environment. Run the command again after moving either one. If an existing Reference Hub launcher differs, inspect it before using `--replace`.
+
+On Windows, create a desktop shortcut after setting up `.venv` with the project dependencies.
+
+```powershell
+.\packaging\windows\install-shortcut.ps1
+```
+
+Use `-Python` to select another `pythonw.exe`. Use `-Replace` only when replacing an existing Reference Hub shortcut.
+
+For a future PyInstaller distribution, include the `assets` directory and specify the platform icon. Install PyInstaller separately in the build environment. Example Windows and macOS builds follow.
+
+```powershell
+python -m PyInstaller --windowed --name ReferenceHub --icon assets/icons/reference-hub.ico --add-data "assets;assets" main.py
+```
+
+```bash
+python -m PyInstaller --windowed --name ReferenceHub --icon assets/icons/reference-hub.icns --add-data "assets:assets" main.py
+```
+
+The generated assets are checked in. To regenerate them from the master, install Pillow in a development environment and run `python scripts/generate_icons.py`.
+
 ## Run tests
 
 ```bash

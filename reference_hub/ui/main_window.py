@@ -35,6 +35,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from reference_hub.app_icon import application_icon
 from reference_hub.database import Annotation, LibraryDatabase, Reference
 from reference_hub.services.pdf_service import PageTextGeometry, PdfDocument, PdfError
 from reference_hub.ui.annotation_view import AnnotationPageLabel
@@ -354,6 +355,7 @@ class PdfRenderTask(QRunnable):
 class MainWindow(QMainWindow):
     def __init__(self) -> None:
         super().__init__()
+        self.setWindowIcon(application_icon())
         self.database = LibraryDatabase()
         self.current_page = "dashboard"
         self.category_filter: int | None = None
