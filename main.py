@@ -16,6 +16,10 @@ def main() -> int:
         from reference_hub.services.pdf_study_worker import main as worker_main
 
         return worker_main()
+    if "--bundle-smoke-test" in sys.argv:
+        from reference_hub.bundle_smoke import run
+
+        return run()
     set_windows_app_id()
     app = QApplication(sys.argv)
     app.setApplicationName("Reference Hub")

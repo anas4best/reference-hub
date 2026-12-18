@@ -23,20 +23,51 @@ Text selection and PDF search require an extractable text layer. The Contents pa
 
 ## Installation
 
-Use a supported 64-bit Python release such as Python 3.12. From the project directory on Ubuntu:
+Download the package for your platform from the [Releases page](https://github.com/anas4best/reference-hub/releases). Published builds do not require a separate Python installation. If no release is available yet, maintainers can build the packages using the instructions below.
+
+### Windows 10/11 (64-bit)
+
+1. Download `ReferenceHub-Windows-x64.zip`.
+2. Extract the entire ZIP to a folder of your choice.
+3. Open `ReferenceHub.exe` inside the extracted folder. Keep the other extracted files beside it.
+
+No desktop shortcut is required.
+
+### Ubuntu (amd64)
+
+1. Download `reference-hub-ubuntu-amd64.deb`.
+2. Open a terminal in the download folder and run
 
 ```bash
+sudo apt install ./reference-hub-ubuntu-amd64.deb
+```
+
+3. Open **Reference Hub** from Applications, or run `reference-hub`.
+
+The package targets Ubuntu 24.04 and later. A package built on a newer Ubuntu release may require that release or later.
+
+If you previously installed the source-checkout launcher, its per-user entry can take precedence over the packaged launcher. Remove the old `org.referencehub.ReferenceHub.desktop` from your user applications directory only if you no longer need that source launcher.
+
+### Run from source
+
+For development, extract the source ZIP and open its project folder, or clone the repository:
+
+```bash
+git clone https://github.com/anas4best/reference-hub.git
+cd reference-hub
+```
+
+On Ubuntu:
+
+```bash
+sudo apt install python3-venv
 python3 -m venv .venv
 . .venv/bin/activate
 python -m pip install -r requirements.txt
 python main.py
 ```
 
-If PySide6 is installed through Ubuntu’s system packages, create the environment with `python3 -m venv --system-site-packages .venv` instead.
-
-PyMuPDF is used for PDF rendering. The reader can fall back to Poppler for rendering and text extraction. On Ubuntu, install it with `sudo apt install poppler-utils` if needed.
-
-On Windows 10 or 11, run these commands in PowerShell from the project directory after installing Python 3.12 with the Python launcher.
+On Windows, install 64-bit Python 3.12 with the Python launcher, then run in PowerShell:
 
 ```powershell
 py -3.12 -m venv .venv
@@ -44,7 +75,9 @@ py -3.12 -m venv .venv
 .\.venv\Scripts\python.exe main.py
 ```
 
-The same `main.py` entry point is used on both systems. PyMuPDF is the recommended Windows PDF backend. Poppler is optional and must be on `PATH` to be detected. The Windows dependency constraint keeps Qt within the versions supporting Windows 10.
+The reader uses PyMuPDF. Poppler is an optional fallback on Ubuntu and can be installed with `sudo apt install poppler-utils`.
+
+The runtime uses Qt Essentials and PyMuPDF 1.x for the reader’s required modules. This avoids installing unused Qt add-ons and document-analysis dependencies.
 
 ## Using the application
 
@@ -62,9 +95,24 @@ Older Windows installations using the previous Linux-style directory are copied 
 
 The library stores PDF paths and metadata. Removing a reference leaves the original PDF unchanged. Annotations and reading progress are stored per reference in SQLite. Reading analytics starts with recorded activity and does not infer historical sessions from saved page positions.
 
-## Desktop launchers and packaging
+## Building distributions
 
-With the virtual environment active, install the per-user Linux launcher with:
+Build on the target operating system in a clean virtual environment with Python 3.12. After activating it, run:
+
+```bash
+python -m pip install -r requirements-build.txt
+python scripts/build_bundle.py
+```
+
+The application directory is `dist/ReferenceHub/`. On Windows, ZIP the entire directory contents together. On Ubuntu amd64, build the package with:
+
+```bash
+bash packaging/ubuntu/build-deb.sh
+```
+
+The package is written to `release/reference-hub-ubuntu-amd64.deb`. The GitHub Actions **Build desktop distributions** workflow also builds and smoke-tests both platforms. Run it manually for downloadable workflow artifacts, or push a `v*` tag to create a draft release with both packages after successful builds. Windows packages should also be checked on Windows 10/11 before publishing.
+
+For a source checkout on Linux, the existing per-user launcher is still available with:
 
 ```bash
 python scripts/install_linux_desktop.py
@@ -72,15 +120,13 @@ python scripts/install_linux_desktop.py
 
 Run it again if the checkout or environment moves. Inspect an existing launcher before using `--replace`.
 
-On Windows, create a desktop shortcut with:
+An optional source-checkout shortcut on Windows can be created with:
 
 ```powershell
 .\packaging\windows\install-shortcut.ps1
 ```
 
-See [Windows testing](docs/windows-testing.md) for the manual verification checklist.
-
-The platform icons are in `assets/icons/`. For a PyInstaller build, include the `assets` directory and select the appropriate `.ico` or `.icns` file. PyInstaller is an optional build dependency.
+See [Windows testing](docs/windows-testing.md) for the manual verification checklist. Platform icons are in `assets/icons/`.
 
 ## Tests
 

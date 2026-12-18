@@ -1,0 +1,80 @@
+name: Build desktop distributions
+
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          architecture: x64
+      - name: Install build dependencies
+        run: python -m pip install -r requirements-build.txt
+      - name: Build and smoke test
+        env:
+          QT_QPA_PLATFORM: offscreen
+        run: |
+          python scripts/build_bundle.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $process = Start-Process -FilePath .\dist\ReferenceHub\ReferenceHub.exe -ArgumentList "--bundle-smoke-test" -Wait -PassThru
+          if ($process.ExitCode -ne 0) { exit $process.ExitCode }
+      - name: Create portable ZIP
+        run: Compress-Archive -Path dist/ReferenceHub/* -DestinationPath ReferenceHub-Windows-x64.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-x64
+          path: ReferenceHub-Windows-x64.zip
+
+  ubuntu:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install build dependencies
+        run: python -m pip install -r requirements-build.txt
+      - name: Build and smoke test
+        env:
+          QT_QPA_PLATFORM: offscreen
+        run: |
+          python scripts/build_bundle.py
+          ./dist/ReferenceHub/ReferenceHub --bundle-smoke-test
+      - name: Build Ubuntu package
+        run: |
+          chmod +x packaging/ubuntu/build-deb.sh
+          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
+            export REFERENCE_HUB_VERSION="${GITHUB_REF_NAME#v}"
+          fi
+          packaging/ubuntu/build-deb.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ubuntu-amd64
+          path: release/reference-hub-ubuntu-amd64.deb
+
+  draft-release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [windows, ubuntu]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: release
+          merge-multiple: true
+      - name: Create draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: gh release create "$GITHUB_REF_NAME" release/* --draft --title "Reference Hub $GITHUB_REF_NAME" --generate-notes
