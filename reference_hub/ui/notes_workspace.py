@@ -1,49 +1,19 @@
-"""Markdown editing and browsing for the personal study workspace."""
+"""Plain-text editing and browsing for the personal study workspace."""
 
 from __future__ import annotations
 
-import re
 import sqlite3
 
 from PySide6.QtCore import Qt, QTimer, Signal
-from PySide6.QtGui import QColor, QKeySequence, QShortcut, QSyntaxHighlighter, QTextCharFormat, QTextCursor
 from PySide6.QtWidgets import (
-    QComboBox, QGridLayout, QHBoxLayout, QLabel, QInputDialog, QListWidget, QListWidgetItem, QMessageBox,
-    QPlainTextEdit, QPushButton, QStackedWidget, QTextBrowser, QToolButton, QVBoxLayout, QWidget,
+    QComboBox, QHBoxLayout, QLabel, QInputDialog, QListWidget, QListWidgetItem, QMessageBox,
+    QPlainTextEdit, QPushButton, QToolButton, QVBoxLayout, QWidget,
 )
 
 from reference_hub.services.personal_notes import NoteConflict, NoteStore, PersonalNote
 
 
-class MarkdownHighlighter(QSyntaxHighlighter):
-    def __init__(self, document) -> None:
-        super().__init__(document)
-        self.formats = {}
-        for name, color in (("heading", "#90aaff"), ("bold", "#e6d6a2"), ("code", "#79d9bd"), ("link", "#83c8ff")):
-            fmt = QTextCharFormat()
-            fmt.setForeground(QColor(color))
-            if name in ("heading", "bold"):
-                fmt.setFontWeight(700)
-            self.formats[name] = fmt
-
-    def highlightBlock(self, text: str) -> None:  # noqa: N802
-        fenced = self.previousBlockState() == 1
-        if text.lstrip().startswith("```") or text.lstrip().startswith("~~~"):
-            self.setCurrentBlockState(0 if fenced else 1)
-            self.setFormat(0, len(text), self.formats["code"])
-            return
-        self.setCurrentBlockState(1 if fenced else 0)
-        if fenced:
-            self.setFormat(0, len(text), self.formats["code"])
-            return
-        if re.match(r"^#{1,6}\s", text):
-            self.setFormat(0, len(text), self.formats["heading"])
-        for pattern, kind in ((r"\*\*.+?\*\*", "bold"), (r"`[^`]+`", "code"), (r"\[[^\]]+\]\([^)]+\)", "link")):
-            for match in re.finditer(pattern, text):
-                self.setFormat(match.start(), len(match.group()), self.formats[kind])
-
-
-class MarkdownEditor(QWidget):
+class PlainTextEditor(QWidget):
     saved = Signal()
 
     def __init__(self, store: NoteStore) -> None:
@@ -57,47 +27,16 @@ class MarkdownEditor(QWidget):
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(8)
-        modes = QHBoxLayout()
-        self.edit_mode = QPushButton("Edit")
-        self.preview_mode = QPushButton("Preview")
-        for button in (self.edit_mode, self.preview_mode):
-            button.setCheckable(True)
-            modes.addWidget(button)
-        self.edit_mode.clicked.connect(lambda: self._mode(False))
-        self.preview_mode.clicked.connect(lambda: self._mode(True))
+        status_row = QHBoxLayout()
+        status_row.addStretch(1)
         self.status = QLabel("No note selected")
         self.status.setProperty("role", "small")
-        modes.addStretch(1)
-        modes.addWidget(self.status)
-        layout.addLayout(modes)
-        self.format_bar = QWidget()
-        tools = QGridLayout(self.format_bar)
-        tools.setContentsMargins(0, 0, 0, 0)
-        tools.setSpacing(3)
-        for index, (text, tip, prefix, suffix) in enumerate((
-            ("H", "Heading", "## ", ""), ("B", "Bold (Ctrl+B)", "**", "**"),
-            ("I", "Italic (Ctrl+I)", "*", "*"), ("•", "Bulleted list", "- ", ""),
-            ("1.", "Numbered list", "1. ", ""), ("</>", "Code block", "\n```\n", "\n```\n"),
-            ("Link", "Insert link", "[", "](https://example.com)"),
-            ("Table", "Insert table", "\n| Column | Column |\n| --- | --- |\n| Value | Value |\n", ""),
-            ("$x$", "LaTeX equation", "$", "$"),
-        )):
-            button = QToolButton()
-            button.setText(text)
-            button.setToolTip(tip)
-            button.clicked.connect(lambda checked=False, a=prefix, b=suffix: self._insert(a, b))
-            tools.addWidget(button, index // 5, index % 5)
-        layout.addWidget(self.format_bar)
-        self.stack = QStackedWidget()
+        status_row.addWidget(self.status)
+        layout.addLayout(status_row)
         self.editor = QPlainTextEdit()
-        self.editor.setPlaceholderText("Write your Markdown notes here…")
-        self.editor.setStyleSheet("QPlainTextEdit {font-family:monospace;font-size:14px;line-height:150%;padding:10px;}")
-        self.highlighter = MarkdownHighlighter(self.editor.document())
-        self.preview = QTextBrowser()
-        self.preview.setOpenExternalLinks(True)
-        self.stack.addWidget(self.editor)
-        self.stack.addWidget(self.preview)
-        layout.addWidget(self.stack, 1)
+        self.editor.setPlaceholderText("Write your notes here…")
+        self.editor.setStyleSheet("QPlainTextEdit {font-size:15px;padding:10px;}")
+        layout.addWidget(self.editor, 1)
         self.conflict_bar = QWidget()
         conflict = QHBoxLayout(self.conflict_bar)
         conflict.setContentsMargins(0, 0, 0, 0)
@@ -121,29 +60,7 @@ class MarkdownEditor(QWidget):
         self.watch.timeout.connect(self._check_external)
         self.watch.start()
         self.editor.textChanged.connect(self._changed)
-        for key, mark in (("Ctrl+B", "**"), ("Ctrl+I", "*")):
-            shortcut = QShortcut(QKeySequence(key), self.editor)
-            shortcut.setContext(Qt.ShortcutContext.WidgetShortcut)
-            shortcut.activated.connect(lambda m=mark: self._insert(m, m))
-        self._mode(False)
         self.setEnabled(False)
-
-    def _mode(self, preview: bool) -> None:
-        self.edit_mode.setChecked(not preview)
-        self.preview_mode.setChecked(preview)
-        self.format_bar.setVisible(not preview)
-        if preview:
-            self.preview.setMarkdown(self.editor.toPlainText())
-        self.stack.setCurrentIndex(int(preview))
-
-    def _insert(self, prefix: str, suffix: str) -> None:
-        cursor = self.editor.textCursor()
-        selected = cursor.selectedText().replace("\u2029", "\n")
-        cursor.insertText(prefix + selected + suffix)
-        if not selected and suffix:
-            cursor.movePosition(QTextCursor.MoveOperation.Left, QTextCursor.MoveMode.MoveAnchor, len(suffix))
-        self.editor.setTextCursor(cursor)
-        self.editor.setFocus()
 
     def load(self, note: PersonalNote | None) -> bool:
         if not self.flush():
@@ -180,7 +97,6 @@ class MarkdownEditor(QWidget):
             else:
                 self.editor.clear()
                 self.status.setText("No note selected")
-            self._mode(False)
         except (OSError, UnicodeError, ValueError) as error:
             self.editor.clear()
             self.status.setText(f"Can't open note: {error}")
@@ -205,7 +121,7 @@ class MarkdownEditor(QWidget):
             return True
         content = self.editor.toPlainText()
         try:
-            # Keep a durable draft before attempting to replace the Markdown file.
+            # Keep a durable draft before attempting to replace the note file.
             self.store.save_draft(self.note.id, content, self.expected)
         except OSError as error:
             self.status.setText(f"Draft couldn't be saved: {error}")
@@ -215,6 +131,7 @@ class MarkdownEditor(QWidget):
             return True
         try:
             self.expected = self.store.save(self.note, content, self.expected)
+            self.note = self.store.get(self.note.id)
             self.dirty = False
             self.status.setText("Saved")
             self.saved.emit()
@@ -293,6 +210,11 @@ class NotesWorkspace(QWidget):
             close.clicked.connect(self.closeRequested)
             heading.addWidget(close)
         side.addLayout(heading)
+        if store.migration_errors:
+            warning = QLabel("Some notes couldn't be migrated. Their original files are preserved.")
+            warning.setWordWrap(True)
+            warning.setToolTip("\n".join(store.migration_errors))
+            side.addWidget(warning)
         self.subject = QComboBox()
         self.references = QComboBox()
         if reference_id is None:
@@ -318,7 +240,7 @@ class NotesWorkspace(QWidget):
         self.go = QPushButton("Go to PDF page")
         self.go.clicked.connect(self._go)
         side.addWidget(self.go)
-        self.editor = MarkdownEditor(store)
+        self.editor = PlainTextEditor(store)
         self.editor.saved.connect(self._saved)
         if reference_id is None:
             self.sidebar.setMinimumWidth(230)

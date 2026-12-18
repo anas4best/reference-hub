@@ -15,7 +15,8 @@ from reference_hub.database import LibraryDatabase
 from reference_hub.services.personal_notes import NoteConflict, NoteStore
 from reference_hub.services.reading_analytics import AnalyticsStore, ReadingTracker
 from reference_hub.services.pdf_service import fitz
-from reference_hub.ui.notes_workspace import MarkdownEditor
+from reference_hub.ui.notes_workspace import PlainTextEditor
+import reference_hub.ui.notes_workspace as notes_ui
 import reference_hub.ui.main_window as main_window
 
 
@@ -105,12 +106,12 @@ def test_empty_analytics_and_no_inferred_completion(library):
     assert report["references"][0]["unique_pages"] == 1
 
 
-def test_markdown_files_conflicts_and_reference_removal(library):
+def test_plain_text_files_conflicts_and_reference_removal(library):
     db, ref = library
     store = NoteStore(db)
     content = "# State space\n\n| a | b |\n|---|---|\n| α | β |\n\n$$ x^2 $$\n\n```python\nprint('✓')\n```"
     note = store.create(ref, "State space", 3, content)
-    assert (store.root / note.relative_path).suffix == ".md"
+    assert (store.root / note.relative_path).suffix == ".txt"
     assert (store.root / note.relative_path).is_file()
     text, version = store.read(note)
     assert text == content
@@ -136,7 +137,7 @@ def test_editor_preserves_external_changes_and_recovers_missing_file(library):
     db, ref = library
     store = NoteStore(db)
     note = store.create(ref, "Draft", content="Original")
-    editor = MarkdownEditor(store)
+    editor = PlainTextEditor(store)
     editor.load(note)
     editor.editor.setPlainText("Local changes")
     path = store.root / note.relative_path
@@ -145,7 +146,7 @@ def test_editor_preserves_external_changes_and_recovers_missing_file(library):
     assert path.read_text(encoding="utf-8") == "External changes"
     assert store.read_draft(note.id)[0] == "Local changes"
     path.unlink()
-    recovered = MarkdownEditor(store)
+    recovered = PlainTextEditor(store)
     recovered.load(note)
     assert recovered.blocked and recovered.editor.toPlainText() == "Local changes"
     recovered._save_copy()
@@ -153,6 +154,85 @@ def test_editor_preserves_external_changes_and_recovers_missing_file(library):
     assert store.read_draft(note.id) is None
     editor.deleteLater()
     recovered.deleteLater()
+    app.processEvents()
+
+
+def test_legacy_notes_migrate_without_overwriting_files_or_metadata(library):
+    db, ref = library
+    store = NoteStore(db)
+    content = "# Heading\r\n\r\n**α** and `code`\n"
+    note = store.create(ref, "Legacy", 7, content)
+    target = store.root / note.relative_path
+    legacy = target.with_suffix(".md")
+    target.rename(legacy)
+    target.write_text("Unrelated file", encoding="utf-8")
+    with db._connect() as conn:
+        conn.execute("UPDATE personal_notes SET relative_path = ? WHERE id = ?",
+                     (legacy.relative_to(store.root).as_posix(), note.id))
+    draft = store.draft_path(note.id).with_suffix(".md")
+    draft.parent.mkdir(parents=True, exist_ok=True)
+    draft.write_text("Unsaved draft", encoding="utf-8")
+    draft.with_suffix(".json").write_text('{"expected":"old"}', encoding="utf-8")
+    migrated = NoteStore(LibraryDatabase(db.path))
+    result = migrated.get(note.id)
+    assert not migrated.migration_errors
+    assert result.id == note.id and result.reference_id == ref and result.page_number == 7
+    assert result.created_at == note.created_at and result.updated_at == note.updated_at
+    assert (migrated.root / result.relative_path).suffix == ".txt"
+    assert migrated.read(result)[0] == content
+    assert legacy.read_bytes() == content.encode()
+    assert target.read_text() == "Unrelated file"
+    assert migrated.read_draft(note.id) == ("Unsaved draft", "old")
+    assert NoteStore(db).get(note.id) == result
+    migrated.clear_draft(note.id)
+    assert not draft.exists()
+
+
+def test_failed_migration_keeps_mapping_and_retries(library):
+    db, ref = library
+    store = NoteStore(db)
+    note = store.create(ref, "Missing", content="Recover me")
+    target = store.root / note.relative_path
+    legacy = target.with_suffix(".md")
+    target.rename(legacy)
+    with db._connect() as conn:
+        conn.execute("UPDATE personal_notes SET relative_path = ? WHERE id = ?",
+                     (legacy.relative_to(store.root).as_posix(), note.id))
+    saved = legacy.read_bytes()
+    legacy.unlink()
+    failed = NoteStore(db)
+    assert failed.migration_errors
+    assert failed.get(note.id).relative_path.endswith(".md")
+    legacy.write_bytes(saved)
+    retried = NoteStore(db)
+    assert not retried.migration_errors
+    assert retried.read(retried.get(note.id))[0] == "Recover me"
+
+
+def test_notes_workspace_create_edit_rename_browse_delete(library, monkeypatch):
+    app = QApplication.instance() or QApplication([])
+    db, ref = library
+    store = NoteStore(db)
+    workspace = notes_ui.NotesWorkspace(store, ref, lambda: 4)
+    monkeypatch.setattr(notes_ui.QInputDialog, "getText", lambda *args, **kwargs: ("First note", True))
+    workspace._new()
+    note = store.get(workspace.current_id)
+    assert note.reference_id == ref and note.page_number == 4
+    workspace.editor.editor.setPlainText("Plain **literal** text\nα")
+    assert workspace.flush()
+    monkeypatch.setattr(notes_ui.QInputDialog, "getText", lambda *args, **kwargs: ("Renamed", True))
+    workspace._rename()
+    assert store.get(note.id).title == "Renamed"
+    browser = notes_ui.NotesWorkspace(NoteStore(LibraryDatabase(db.path)))
+    assert browser.current_id == note.id
+    assert browser.editor.editor.toPlainText() == "Plain **literal** text\nα"
+    monkeypatch.setattr(notes_ui.QMessageBox, "question",
+                        lambda *args, **kwargs: notes_ui.QMessageBox.StandardButton.Yes)
+    browser._delete()
+    assert not store.list()
+    assert not (store.root / note.relative_path).exists()
+    workspace.deleteLater()
+    browser.deleteLater()
     app.processEvents()
 
 
@@ -198,8 +278,7 @@ def test_split_notes_and_analytics_in_reader(tmp_path: Path, monkeypatch):
     notes.editor.editor.setPlainText("# Notes\n\n$E=mc^2$\n")
     wait(app, lambda: not notes.editor.dirty)
     assert window.note_store.read(note)[0].startswith("# Notes")
-    notes.editor.preview_mode.click()
-    assert "Notes" in notes.editor.preview.toPlainText()
+    assert notes.editor.editor.toPlainText() == "# Notes\n\n$E=mc^2$\n"
     window._reader_splitter.setSizes([500, 400])
     window._toggle_notes(False)
     window._enter_fullscreen()
