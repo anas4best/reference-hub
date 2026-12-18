@@ -906,9 +906,10 @@ class MainWindow(QMainWindow):
                 "QPushButton#recentOpenButton:focus, QToolButton#recentMenuButton:focus { border-color:#879ff4; }"
             )
         else:
+            row.setObjectName("referenceRow")
             row.setStyleSheet(
-                "QFrame { background:#121b28; border:1px solid #253248; border-radius:11px; }"
-                "QFrame:hover { border-color:#3a4b67; background:#151f2e; }"
+                "QFrame#referenceRow { background:#121b28; border:1px solid #253248; border-radius:11px; }"
+                "QFrame#referenceRow:hover { border-color:#3a4b67; background:#151f2e; }"
             )
         row_layout = QHBoxLayout(row)
         if recent:
