@@ -135,6 +135,10 @@ python -m pip install -r requirements-dev.txt
 python -m pytest -q
 ```
 
+## Contributing
+
+Bug reports, documentation improvements, and pull requests are welcome. See [CONTRIBUTING.md](CONTRIBUTING.md) for setup and testing instructions.
+
 ## License
 
 Reference Hub's source code is licensed under the [GNU General Public License v3.0](LICENSE) (GPL-3.0-only).
