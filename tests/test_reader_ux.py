@@ -156,7 +156,7 @@ def test_fixed_annotation_tools_pen_pin_eraser_undo_and_redo(
 
     window._set_annotation_color("green")
     window._annotation_tool_buttons["highlight"].click()
-    drag(label, QPointF(18, 37), QPointF(140, 62), qapp)
+    drag(label, label._page_point_to_widget((30, 49)), label._page_point_to_widget((110, 49)), qapp)
     highlights = [item for item in window.database.list_annotations(ref_id) if item.kind == "highlight"]
     assert len(highlights) == 1 and highlights[0].color == "green"
     send_key(window, Qt.Key.Key_Z, Qt.KeyboardModifier.ControlModifier, qapp)

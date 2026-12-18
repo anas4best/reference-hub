@@ -213,7 +213,9 @@ class PdfDocument:
                 page = document.load_page(page_number - 1)
                 rect = page.rect
                 words_list = []
-                for word in page.get_text("words", sort=True):
+                # Preserve the PDF's text blocks. Sorting individual words by
+                # position interleaves neighboring columns on the same row.
+                for word in page.get_text("words", sort=False):
                     if len(word) < 5 or not str(word[4]).strip():
                         continue
                     # Text extraction uses unrotated page coordinates; the pixmap

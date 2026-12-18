@@ -9,7 +9,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 import pytest
 from PySide6.QtCore import QEvent, QEventLoop, QTimer, Qt
 from PySide6.QtGui import QColor, QImage, QKeyEvent
-from PySide6.QtWidgets import QApplication, QLabel, QPushButton, QToolButton
+from PySide6.QtWidgets import QApplication, QFrame, QLabel, QPushButton, QToolButton
 
 from reference_hub.database import LibraryDatabase
 import reference_hub.ui.main_window as main_window
@@ -75,6 +75,44 @@ def test_library_category_switch_filters_references(tmp_path: Path, monkeypatch,
     assert window.category_filter == categories[2]["id"]
     assert "Robot Dynamics" in labels
     assert "Modern Control Theory" not in labels
+    window.close()
+
+
+def test_dashboard_summary_and_recent_rows_keep_actions_and_subject_cards(tmp_path: Path, monkeypatch, qapp) -> None:
+    database_path = tmp_path / "dashboard.sqlite3"
+    database = LibraryDatabase(database_path)
+    category_id = database.categories()[0]["id"]
+    reference_ids = []
+    for title in ("Flight dynamics", "Control theory"):
+        path = tmp_path / f"{title}.pdf"
+        path.write_bytes(b"%PDF-1.4\n%%EOF\n")
+        reference_id = database.add_reference(title, path, category_id)
+        database.save_progress(reference_id, 23)
+        database.mark_opened(reference_id)
+        reference_ids.append(reference_id)
+    monkeypatch.setattr(main_window, "LibraryDatabase", lambda: LibraryDatabase(database_path))
+    window = main_window.MainWindow()
+    window.show()
+    qapp.processEvents()
+    dashboard = window.content_stack.currentWidget()
+    metrics = dashboard.findChildren(QFrame, "metricCard")
+    assert any(
+        [label.text() for label in card.findChildren(QLabel)] == ["References", "2", "In your library"]
+        for card in metrics
+    )
+    rows = dashboard.findChildren(QFrame, "recentReferenceRow")
+    assert len(rows) == 2
+    for row in rows:
+        labels = [label.text() for label in row.findChildren(QLabel)]
+        assert any("Last read on page 23" in label for label in labels)
+    subjects = dashboard.findChildren(QFrame, "subjectCard")
+    assert len(subjects) == len(database.categories())
+    assert all("QFrame#subjectCard:hover" in card.styleSheet() for card in subjects)
+    opened = []
+    monkeypatch.setattr(window, "_open_reference", lambda reference_id: opened.append(reference_id))
+    for row in rows:
+        row.findChild(QPushButton, "recentOpenButton").click()
+    assert set(opened) == set(reference_ids)
     window.close()
 
 

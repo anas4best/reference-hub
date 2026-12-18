@@ -459,8 +459,10 @@ class MainWindow(QMainWindow):
 
         side.addStretch(1)
         info = QFrame()
+        info.setObjectName("sidebarInfo")
         info.setStyleSheet(
-            "QFrame { background:#121c2a; border:1px solid #25344a; border-radius:12px; }"
+            "QFrame#sidebarInfo { background:#121c2a; border:1px solid #25344a; border-radius:12px; }"
+            "QLabel { background:transparent; border:0; }"
         )
         info_layout = QVBoxLayout(info)
         info_layout.setContentsMargins(13, 13, 13, 13)
@@ -743,19 +745,26 @@ class MainWindow(QMainWindow):
 
     def _metric_card(self, label: str, value: str, hint: str, accent: str) -> QFrame:
         card = QFrame()
+        card.setObjectName("metricCard")
         card.setStyleSheet(
-            f"QFrame {{ background:#121b28; border:1px solid #243147; border-radius:12px; "
-            f"border-top:2px solid {accent}; }}"
+            "QFrame#metricCard { background:#131d2b; border:1px solid #26344a; border-radius:12px; }"
+            "QLabel#metricLabel, QLabel#metricValue, QLabel#metricHint { background:transparent; border:0; }"
+            "QLabel#metricLabel { color:#b9c6d9; font-size:13px; font-weight:600; }"
+            "QLabel#metricValue { color:#f1f5fb; font-size:30px; font-weight:750; }"
+            "QLabel#metricHint { color:#8f9caf; font-size:11px; }"
         )
         box = QVBoxLayout(card)
-        box.setContentsMargins(16, 13, 16, 13)
-        box.setSpacing(3)
-        box.addWidget(self._role_label(label.upper(), "eyebrow"))
+        box.setContentsMargins(18, 15, 18, 15)
+        box.setSpacing(4)
+        heading = QLabel(label)
+        heading.setObjectName("metricLabel")
+        heading.setStyleSheet(f"color:{accent}; background:transparent; border:0;")
+        box.addWidget(heading)
         number = QLabel(value)
-        number.setStyleSheet("font-size:23px;font-weight:750;color:#f1f5fb;")
+        number.setObjectName("metricValue")
         box.addWidget(number)
         hint_label = QLabel(hint)
-        hint_label.setProperty("role", "small")
+        hint_label.setObjectName("metricHint")
         box.addWidget(hint_label)
         return card
 
@@ -884,17 +893,33 @@ class MainWindow(QMainWindow):
 
     def _reference_row(self, reference: Reference, recent: bool = False) -> QFrame:
         row = QFrame()
-        row.setStyleSheet(
-            "QFrame { background:#121b28; border:1px solid #253248; border-radius:11px; }"
-            "QFrame:hover { border-color:#3a4b67; background:#151f2e; }"
-        )
+        if recent:
+            row.setObjectName("recentReferenceRow")
+            row.setStyleSheet(
+                "QFrame#recentReferenceRow { background:#121b28; border:0; border-bottom:1px solid #253248; }"
+                "QLabel { background:transparent; border:0; }"
+                "QPushButton#recentOpenButton, QToolButton#recentMenuButton { background:transparent; "
+                "border:1px solid transparent; color:#b6c5e3; border-radius:7px; padding:7px 10px; }"
+                "QPushButton#recentOpenButton:hover, QToolButton#recentMenuButton:hover { background:#202d41; }"
+                "QPushButton#recentOpenButton:focus, QToolButton#recentMenuButton:focus { border-color:#879ff4; }"
+            )
+        else:
+            row.setStyleSheet(
+                "QFrame { background:#121b28; border:1px solid #253248; border-radius:11px; }"
+                "QFrame:hover { border-color:#3a4b67; background:#151f2e; }"
+            )
         row_layout = QHBoxLayout(row)
-        row_layout.setContentsMargins(14, 11, 12, 11)
-        row_layout.setSpacing(12)
+        if recent:
+            row_layout.setContentsMargins(16, 13, 12, 13)
+        else:
+            row_layout.setContentsMargins(14, 11, 12, 11)
+        row_layout.setSpacing(14 if recent else 12)
         pdf_mark = QLabel("PDF")
         pdf_mark.setAlignment(Qt.AlignmentFlag.AlignCenter)
         pdf_mark.setFixedSize(36, 39)
         pdf_mark.setStyleSheet(
+            "background:#302333;color:#f2a2aa;border:0;border-radius:8px;font-size:10px;font-weight:800;"
+            if recent else
             "background:#352334;color:#f2a2aa;border:1px solid #573947;border-radius:8px;"
             "font-size:10px;font-weight:800;"
         )
@@ -902,10 +927,12 @@ class MainWindow(QMainWindow):
         details = QVBoxLayout()
         details.setSpacing(4)
         title = QLabel(reference.title)
-        title.setStyleSheet("font-size:14px;font-weight:680;color:#eaf0f9;")
+        title.setStyleSheet("font-size:16px;font-weight:680;color:#eaf0f9;background:transparent;border:0;"
+                            if recent else "font-size:14px;font-weight:680;color:#eaf0f9;")
         title.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
         title.setWordWrap(True)
-        meta_text = f"{reference.category_name}   ·   Page {reference.last_page}"
+        meta_text = (f"{reference.category_name}  ·  Last read on page {reference.last_page}" if recent
+                     else f"{reference.category_name}   ·   Page {reference.last_page}")
         if not reference.path.is_file():
             meta_text = f"{reference.category_name}   ·   File unavailable"
         meta = QLabel(meta_text)
@@ -922,13 +949,13 @@ class MainWindow(QMainWindow):
             row_layout.addWidget(path_label)
         open_button = QPushButton("Open")
         open_button.setIcon(svg_icon("open", "#b6c5e3", 16))
-        open_button.setObjectName("quietButton")
+        open_button.setObjectName("recentOpenButton" if recent else "quietButton")
         open_button.clicked.connect(lambda checked=False, rid=reference.id: self._open_reference(rid))
         row_layout.addWidget(open_button)
         menu_button = QToolButton()
         menu_button.setText("···")
         menu_button.setToolTip("More actions")
-        menu_button.setObjectName("quietButton")
+        menu_button.setObjectName("recentMenuButton" if recent else "quietButton")
         menu = QMenu(menu_button)
         edit = menu.addAction(svg_icon("edit", "#aebbd0", 16), "Edit details")
         remove = menu.addAction(svg_icon("trash", "#e49ba4", 16), "Remove from library")
@@ -1160,6 +1187,13 @@ class MainWindow(QMainWindow):
         self._reader_image.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self._reader_image.setStyleSheet("background:#ffffff;border:0;")
         self._reader_image.textSelected.connect(self._on_text_selected)
+        self._reader_image.textSelectionCleared.connect(self._on_text_selection_cleared)
+        self._reader_image.textSelectionUnavailable.connect(
+            lambda: self.statusBar().showMessage(
+                "This page has no selectable text layer. Scanned pages need OCR before text highlighting is available.",
+                8000,
+            )
+        )
         self._reader_image.areaSelected.connect(self._on_area_selected)
         self._reader_image.noteActivated.connect(self._show_annotation_note)
         self._reader_image.penStrokeFinished.connect(self._save_pen_stroke)
@@ -1581,6 +1615,10 @@ class MainWindow(QMainWindow):
         self._refresh_current_page_annotations()
         self.statusBar().showMessage(f"{kind.replace('_', ' ').capitalize()} saved", 3500)
         return True
+
+    def _on_text_selection_cleared(self) -> None:
+        self._selected_text = ""
+        self._selected_rects = []
 
     def _on_text_selected(
         self, text: str, positions: object

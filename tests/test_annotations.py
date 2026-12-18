@@ -26,9 +26,9 @@ def annotation_qapp():
     application.quit()
 
 
-def make_pdf(path: Path) -> Path:
+def make_pdf(path: Path, pages: list[tuple[int, int, bytes]] | None = None) -> Path:
     """Write a small valid three-page PDF with portrait and landscape pages."""
-    pages = [
+    pages = pages or [
         (300, 400, b"BT /F1 18 Tf 40 330 Td (State-space representation for control design) Tj ET"),
         (500, 300, b"BT /F1 18 Tf 40 230 Td (Landscape diagram and transfer function) Tj ET"),
         (300, 400, b"BT /F1 16 Tf 40 320 Td (Page three engineering notes) Tj ET"),
@@ -200,7 +200,7 @@ def test_page_widget_selects_word_boxes_and_maps_annotations_at_zoom(annotation_
     annotation_qapp.processEvents()
     selections: list[tuple[str, object]] = []
     label.textSelected.connect(lambda text, rects: selections.append((text, rects)))
-    send_drag(label, QPointF(98, 195), QPointF(375, 250), annotation_qapp)
+    send_drag(label, QPointF(105, 210), QPointF(295, 210), annotation_qapp)
     assert selections
     text, rects = selections[-1]
     assert text == "State-space representation"
@@ -241,17 +241,110 @@ def test_highlight_selection_uses_word_bounds_for_word_sentence_and_multiple_lin
 
     selected: list[tuple[str, object]] = []
     label.textSelected.connect(lambda text, rects: selected.append((text, rects)))
-    send_drag(label, QPointF(39, 79), QPointF(142, 113), annotation_qapp)
+    def center(word: PdfWord) -> QPointF:
+        return QPointF(word.x0 + word.x1, word.y0 + word.y1)
+
+    send_drag(label, center(words[0]), center(words[0]), annotation_qapp)
     assert selected[-1] == ("State-space", [(20, 40, 70, 56)])
 
-    send_drag(label, QPointF(39, 79), QPointF(632, 113), annotation_qapp)
+    send_drag(label, center(words[0]), center(words[4]), annotation_qapp)
     assert selected[-1][0] == "State-space representation for control systems"
     assert selected[-1][1] == [(word.x0, word.y0, word.x1, word.y1) for word in words[:5]]
 
-    send_drag(label, QPointF(39, 79), QPointF(632, 163), annotation_qapp)
+    send_drag(label, center(words[0]), center(words[6]), annotation_qapp)
     assert selected[-1][0] == "State-space representation for control systems\nis important"
     assert selected[-1][1] == [(word.x0, word.y0, word.x1, word.y1) for word in words]
+    # Crossing the line break selects the end of the first line and the start
+    # of the next, even when the endpoints form a very narrow rectangle.
+    send_drag(label, center(words[3]), center(words[5]), annotation_qapp)
+    assert selected[-1][0] == "control systems\nis"
+    assert selected[-1][1] == [(word.x0, word.y0, word.x1, word.y1) for word in words[3:6]]
+    send_drag(label, center(words[5]), center(words[3]), annotation_qapp)
+    assert selected[-1][0] == "control systems\nis"
     label.close()
+
+
+def test_highlight_drag_previews_only_text_and_rejects_blank_start(annotation_qapp) -> None:
+    label = AnnotationPageLabel()
+    image = QImage(400, 400, QImage.Format.Format_RGB32)
+    image.fill(QColor("white"))
+    label.setPixmap(QPixmap.fromImage(image))
+    label.setFixedSize(image.size())
+    words = (
+        PdfWord("First", 20, 40, 50, 55),
+        PdfWord("line", 55, 40, 80, 55),
+        PdfWord("next", 20, 65, 50, 80),
+        PdfWord("line", 55, 65, 80, 80),
+    )
+    label.set_page_geometry(PageTextGeometry(400, 400, words))
+    label.set_active_tool("highlight", "green")
+    label.show()
+    annotation_qapp.processEvents()
+    selections = []
+    label.textSelected.connect(lambda text, rects: selections.append((text, rects)))
+
+    def mouse(event_type, point, button, buttons):
+        event = QMouseEvent(event_type, point, QPointF(label.mapToGlobal(point.toPoint())),
+                            button, buttons, Qt.KeyboardModifier.NoModifier)
+        QApplication.sendEvent(label, event)
+
+    mouse(QEvent.Type.MouseButtonPress, QPointF(65, 47), Qt.MouseButton.LeftButton, Qt.MouseButton.LeftButton)
+    mouse(QEvent.Type.MouseMove, QPointF(35, 72), Qt.MouseButton.NoButton, Qt.MouseButton.LeftButton)
+    assert label._drag_preview_rect() is None
+    assert label.selected_rects == [(55, 40, 80, 55), (20, 65, 50, 80)]
+    assert label.grab().toImage().pixelColor(52, 60) == QColor("white")
+    assert not selections
+    mouse(QEvent.Type.MouseButtonRelease, QPointF(35, 72), Qt.MouseButton.LeftButton, Qt.MouseButton.NoButton)
+    assert selections[-1][0] == "line\nnext"
+
+    send_drag(label, QPointF(150, 100), QPointF(35, 72), annotation_qapp)
+    assert len(selections) == 1 and not label.selected_rects
+    unavailable = []
+    label.textSelectionUnavailable.connect(lambda: unavailable.append(True))
+    label.set_page_geometry(PageTextGeometry(400, 400, ()))
+    send_drag(label, QPointF(35, 47), QPointF(65, 72), annotation_qapp)
+    assert unavailable == [True] and len(selections) == 1
+    label.close()
+
+
+@pytest.mark.parametrize("engine", ["default", "poppler"])
+def test_real_two_column_pdf_selection_stays_in_its_text_block(tmp_path, monkeypatch, annotation_qapp, engine) -> None:
+    if engine == "poppler":
+        if not all(pdf_service.shutil.which(tool) for tool in ("pdfinfo", "pdftoppm", "pdftotext")):
+            pytest.skip("Poppler is unavailable")
+        monkeypatch.setattr(pdf_service, "fitz", None)
+    if not engine_available():
+        pytest.skip("PDF rendering needs PyMuPDF or Poppler")
+    stream = (
+        b"BT /F1 12 Tf 45 720 Td (Left first line) Tj 0 -18 Td (Left second line) Tj "
+        b"0 -18 Td (Left third line) Tj ET "
+        b"BT /F1 12 Tf 330 720 Td (Right first line) Tj 0 -18 Td (Right second line) Tj "
+        b"0 -18 Td (Right third line) Tj ET"
+    )
+    source = make_pdf(tmp_path / "two columns.pdf", [(600, 800, stream)])
+    document = PdfDocument(source)
+    try:
+        geometry = document.text_geometry(1)
+        image = document.render(1, 100)
+        label = AnnotationPageLabel()
+        label.setPixmap(QPixmap.fromImage(image))
+        label.setFixedSize(image.size())
+        label.set_page_geometry(geometry)
+        label.set_active_tool("highlight")
+        label.show()
+        annotation_qapp.processEvents()
+        first = next(word for word in geometry.words if word.text == "first" and word.x0 < 200)
+        third = next(word for word in geometry.words if word.text == "third" and word.x0 < 200)
+
+        def center(word):
+            return label._page_point_to_widget(((word.x0 + word.x1) / 2, (word.y0 + word.y1) / 2))
+
+        send_drag(label, center(first), center(third), annotation_qapp)
+        assert label.selected_text == "first line\nLeft second line\nLeft third"
+        assert all(rect[2] < 200 for rect in label.selected_rects)
+        label.close()
+    finally:
+        document.close()
 
 
 def test_highlight_and_underline_are_painted_over_the_page_image(annotation_qapp) -> None:
@@ -310,10 +403,18 @@ def test_reader_annotation_workflow_persists_and_keeps_progress(tmp_path: Path, 
     scale_x = image.width() / geometry.width
     scale_y = image.height() / geometry.height
     selected_words = geometry.words[:2]
-    start = QPointF(selected_words[0].x0 * scale_x, selected_words[0].y0 * scale_y)
-    end = QPointF(selected_words[1].x1 * scale_x, selected_words[1].y1 * scale_y)
-    send_drag(label, QPointF(start.x() - 2, start.y() - 2), QPointF(end.x() + 2, end.y() + 2), annotation_qapp)
+
+    def word_center(word: PdfWord) -> QPointF:
+        return QPointF((word.x0 + word.x1) * scale_x / 2, (word.y0 + word.y1) * scale_y / 2)
+
+    start = word_center(selected_words[0])
+    end = word_center(selected_words[1])
+    send_drag(label, start, end, annotation_qapp)
     assert window._selected_text == "State-space representation"
+    blank = label._page_point_to_widget((250, 250))
+    send_drag(label, blank, blank, annotation_qapp)
+    assert not window._selected_text and not window._selected_rects
+    send_drag(label, start, end, annotation_qapp)
 
     window._save_highlight("yellow")
     saved = window.database.list_annotations(reference_id)
@@ -333,21 +434,21 @@ def test_reader_annotation_workflow_persists_and_keeps_progress(tmp_path: Path, 
         lambda *args, **kwargs: ("Review controllability before the exam.", True),
     )
     # Re-select to exercise the text-attached note path.
-    send_drag(label, QPointF(start.x() - 2, start.y() - 2), QPointF(end.x() + 2, end.y() + 2), annotation_qapp)
+    send_drag(label, start, end, annotation_qapp)
     window._add_text_note()
     note = window.database.list_annotations(reference_id)[0]
     assert note.kind == "text_note" and note.selected_text == "State-space representation"
     window._edit_annotation(note)
     assert window.database.list_annotations(reference_id)[0].content == "Review controllability before the exam."
 
-    send_drag(label, QPointF(start.x() - 2, start.y() - 2), QPointF(end.x() + 2, end.y() + 2), annotation_qapp)
+    send_drag(label, start, end, annotation_qapp)
     window._save_underline()
     underline = next(item for item in window.database.list_annotations(reference_id) if item.kind == "underline")
     window._delete_annotation(underline)
     assert all(item.kind != "underline" for item in window.database.list_annotations(reference_id))
-    send_drag(label, QPointF(start.x() - 2, start.y() - 2), QPointF(end.x() + 2, end.y() + 2), annotation_qapp)
+    send_drag(label, start, end, annotation_qapp)
     window._save_underline()
-    send_drag(label, QPointF(start.x() - 2, start.y() - 2), QPointF(end.x() + 2, end.y() + 2), annotation_qapp)
+    send_drag(label, start, end, annotation_qapp)
     window._save_highlight("blue")
     window._set_page(2)
     wait_for_render(window, annotation_qapp, 2)

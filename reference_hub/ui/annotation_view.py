@@ -6,7 +6,7 @@ from collections.abc import Iterable
 
 from PySide6.QtCore import QPointF, QRectF, Qt, Signal
 from PySide6.QtGui import QColor, QMouseEvent, QPainter, QPainterPath, QPen, QWheelEvent
-from PySide6.QtWidgets import QLabel
+from PySide6.QtWidgets import QLabel, QToolTip
 
 from reference_hub.services.pdf_service import PageTextGeometry, PdfWord
 
@@ -22,6 +22,8 @@ class AnnotationPageLabel(QLabel):
     """Keep the existing raster reader and add a selectable annotation overlay."""
 
     textSelected = Signal(str, object)
+    textSelectionCleared = Signal()
+    textSelectionUnavailable = Signal()
     areaSelected = Signal(object)
     noteActivated = Signal(int)
     penStrokeFinished = Signal(object)
@@ -34,6 +36,9 @@ class AnnotationPageLabel(QLabel):
         self._page_width = 0.0
         self._page_height = 0.0
         self._words: tuple[PdfWord, ...] = ()
+        self._text_lines: list[list[int]] = []
+        self._word_line_ids: list[int] = []
+        self._text_anchor: int | None = None
         self._annotations: list[object] = []
         self._selection_mode = "text"
         self._drag_start: QPointF | None = None
@@ -61,6 +66,7 @@ class AnnotationPageLabel(QLabel):
         self._page_width = geometry.width if geometry else 0.0
         self._page_height = geometry.height if geometry else 0.0
         self._words = geometry.words if geometry else ()
+        self._index_text_lines()
         self.clear_selection()
         self.update()
 
@@ -82,6 +88,7 @@ class AnnotationPageLabel(QLabel):
         self._selection_mode = "text"
         self._drag_start = None
         self._drag_end = None
+        self._text_anchor = None
         self._live_points = []
         self._update_cursor()
         self.update()
@@ -100,9 +107,11 @@ class AnnotationPageLabel(QLabel):
     def clear_selection(self) -> None:
         self._drag_start = None
         self._drag_end = None
+        self._text_anchor = None
         self._selected_rects = []
         self._selected_text = ""
         self._selection_mode = "text"
+        self.textSelectionCleared.emit()
         self._update_cursor()
         self.update()
 
@@ -116,6 +125,21 @@ class AnnotationPageLabel(QLabel):
                     return
             if self._active_tool == "pin" and self._selection_mode != "area":
                 self.pinPlaced.emit(self._pixel_point_to_page(event.position()))
+                event.accept()
+                return
+            if self._active_tool in {"select", "highlight"} and not self._is_area_selection():
+                self.clear_selection()
+                if not self._words and self.has_page_geometry:
+                    QToolTip.showText(
+                        event.globalPosition().toPoint(),
+                        "This page has no selectable text layer. Scanned pages need OCR for text highlighting.",
+                        self,
+                    )
+                    self.textSelectionUnavailable.emit()
+                elif self._words:
+                    self._text_anchor = self._word_at(self._pixel_point_to_page(event.position()))
+                    if self._text_anchor is not None:
+                        self._select_text_to(self._text_anchor)
                 event.accept()
                 return
             self._drag_start = event.position()
@@ -136,6 +160,10 @@ class AnnotationPageLabel(QLabel):
         super().mousePressEvent(event)
 
     def mouseMoveEvent(self, event: QMouseEvent) -> None:  # noqa: N802 - Qt override
+        if self._text_anchor is not None:
+            self._select_text_to(self._nearest_word(self._pixel_point_to_page(event.position())))
+            event.accept()
+            return
         if self._drag_start is not None:
             if self._uses_rectangle_gesture():
                 self._drag_end = event.position()
@@ -148,6 +176,14 @@ class AnnotationPageLabel(QLabel):
         super().mouseMoveEvent(event)
 
     def mouseReleaseEvent(self, event: QMouseEvent) -> None:  # noqa: N802 - Qt override
+        if event.button() == Qt.MouseButton.LeftButton and self._text_anchor is not None:
+            self._select_text_to(self._nearest_word(self._pixel_point_to_page(event.position())))
+            self._text_anchor = None
+            if self._selected_rects:
+                self.textSelected.emit(self._selected_text, self.selected_rects)
+            self.update()
+            event.accept()
+            return
         if event.button() != Qt.MouseButton.LeftButton or self._drag_start is None:
             super().mouseReleaseEvent(event)
             return
@@ -187,21 +223,9 @@ class AnnotationPageLabel(QLabel):
             event.accept()
             return
 
-        pixel_rect = self._drag_pixel_rect()
         self._drag_start = None
         self._drag_end = None
         self._live_points = []
-        if pixel_rect is None or pixel_rect.width() < 4 or pixel_rect.height() < 4:
-            self._selection_mode = "text"
-            self._update_cursor()
-            self.update()
-            event.accept()
-            return
-        page_rect = self._pixel_rect_to_page(pixel_rect)
-        selected = [word for word in self._words if self._intersects(page_rect, self._word_rect(word))]
-        if selected:
-            self._selected_text, self._selected_rects = self._line_selection(selected)
-            self.textSelected.emit(self._selected_text, self.selected_rects)
         self.update()
         event.accept()
 
@@ -217,10 +241,8 @@ class AnnotationPageLabel(QLabel):
             if kind == "highlight":
                 color = QColor(ANNOTATION_TINTS.get(getattr(annotation, "color", None), "#ffe36e"))
                 color.setAlpha(100)
-                painter.setPen(QPen(color.darker(118), 1))
-                painter.setBrush(color)
-                for rect in positions:
-                    painter.drawRoundedRect(self._page_rect_to_widget(rect), 2.0, 2.0)
+                for rect in self._highlight_regions(positions):
+                    painter.fillRect(self._page_rect_to_widget(rect), color)
             elif kind == "underline":
                 color = QColor(ANNOTATION_TINTS.get(getattr(annotation, "color", None), "#f18ea5"))
                 color.setAlpha(235)
@@ -256,13 +278,12 @@ class AnnotationPageLabel(QLabel):
                     painter.drawLine(QPointF(marker.x() - 2, marker.y()), QPointF(marker.x() + 2, marker.y()))
                     painter.drawLine(QPointF(marker.x() - 2, marker.y() + 2), QPointF(marker.x() + 2, marker.y() + 2))
 
-        for rect in self._selected_rects:
+        for rect in self._highlight_regions(self._selected_rects):
             mapped = self._page_rect_to_widget(rect)
-            tint = QColor("#6f91ff")
-            tint.setAlpha(72)
-            painter.setPen(QPen(QColor("#5175e6"), 1.0, Qt.PenStyle.DashLine))
-            painter.setBrush(tint)
-            painter.drawRect(mapped)
+            tint = QColor(ANNOTATION_TINTS.get(self._active_color, "#ffe36e")
+                          if self._active_tool == "highlight" else "#6f91ff")
+            tint.setAlpha(100 if self._active_tool == "highlight" else 72)
+            painter.fillRect(mapped, tint)
 
         drag = self._drag_preview_rect()
         if drag is not None:
@@ -342,7 +363,7 @@ class AnnotationPageLabel(QLabel):
         return self._active_tool == "area" or self._selection_mode == "area"
 
     def _uses_rectangle_gesture(self) -> bool:
-        return self._active_tool in {"select", "highlight", "area"} or self._selection_mode == "area"
+        return self._is_area_selection()
 
     def _drag_preview_rect(self) -> QRectF | None:
         if not self._uses_rectangle_gesture():
@@ -354,37 +375,87 @@ class AnnotationPageLabel(QLabel):
         return (word.x0, word.y0, word.x1, word.y1)
 
     @staticmethod
-    def _intersects(a: tuple[float, float, float, float], b: tuple[float, float, float, float]) -> bool:
-        return a[0] < b[2] and a[2] > b[0] and a[1] < b[3] and a[3] > b[1]
+    def _highlight_regions(rects: Iterable[tuple[float, float, float, float]]) -> list[tuple[float, float, float, float]]:
+        """Join neighboring word boxes on one line for a continuous highlight."""
+        regions: list[tuple[float, float, float, float]] = []
+        for x0, y0, x1, y1 in rects:
+            if regions:
+                left, top, right, bottom = regions[-1]
+                height = max(bottom - top, y1 - y0, 1.0)
+                center_delta = abs((top + bottom - y0 - y1) / 2)
+                gap = x0 - right
+                if center_delta <= height * 0.35 and -height * 0.3 <= gap <= max(3.0, height * 0.65):
+                    regions[-1] = (min(left, x0), min(top, y0), max(right, x1), max(bottom, y1))
+                    continue
+            regions.append((x0, y0, x1, y1))
+        return regions
+
+    def _index_text_lines(self) -> None:
+        """Keep extraction order and identify line breaks for cursor selection."""
+        self._text_lines = []
+        self._word_line_ids = []
+        for index, word in enumerate(self._words):
+            new_line = not self._text_lines
+            if not new_line:
+                previous = self._words[self._text_lines[-1][-1]]
+                height = max(word.y1 - word.y0, previous.y1 - previous.y0, 1.0)
+                center_delta = abs((word.y0 + word.y1 - previous.y0 - previous.y1) / 2)
+                new_line = (center_delta > height * 0.48 or word.x0 < previous.x0
+                            or word.x0 - previous.x1 > max(24.0, height * 3))
+            if new_line:
+                self._text_lines.append([])
+            self._text_lines[-1].append(index)
+            self._word_line_ids.append(len(self._text_lines) - 1)
 
     @staticmethod
-    def _line_selection(words: list[PdfWord]) -> tuple[str, list[tuple[float, float, float, float]]]:
-        ordered = sorted(words, key=lambda word: ((word.y0 + word.y1) / 2, word.x0))
-        lines: list[list[PdfWord]] = []
-        for word in ordered:
-            center = (word.y0 + word.y1) / 2
-            height = word.y1 - word.y0
-            line = next(
-                (
-                    candidate
-                    for candidate in lines
-                    if abs(center - sum((item.y0 + item.y1) / 2 for item in candidate) / len(candidate))
-                    <= max(height, max(item.y1 - item.y0 for item in candidate)) * 0.48
-                ),
-                None,
-            )
-            if line is None:
-                lines.append([word])
-            else:
-                line.append(word)
-        lines.sort(key=lambda line: min(item.y0 for item in line))
-        word_rects: list[tuple[float, float, float, float]] = []
-        text_lines: list[str] = []
-        for line in lines:
-            line.sort(key=lambda word: word.x0)
-            word_rects.extend(AnnotationPageLabel._word_rect(word) for word in line)
-            text_lines.append(" ".join(word.text for word in line))
-        return "\n".join(text_lines), word_rects
+    def _distance_to_word(point: tuple[float, float], word: PdfWord) -> float:
+        x, y = point
+        dx = max(word.x0 - x, 0.0, x - word.x1)
+        dy = max(word.y0 - y, 0.0, y - word.y1)
+        return dx * dx + dy * dy
+
+    def _word_at(self, point: tuple[float, float]) -> int | None:
+        """Start selection only on text, with a small tolerance at glyph edges."""
+        if not self._words:
+            return None
+        index = min(range(len(self._words)), key=lambda i: self._distance_to_word(point, self._words[i]))
+        return index if self._distance_to_word(point, self._words[index]) <= 4.0 else None
+
+    def _nearest_word(self, point: tuple[float, float]) -> int | None:
+        if not self._text_lines:
+            return None
+        x, y = point
+        lines = []
+        for line in self._text_lines:
+            words = [self._words[index] for index in line]
+            top = min(word.y0 for word in words)
+            bottom = max(word.y1 for word in words)
+            left = min(word.x0 for word in words)
+            right = max(word.x1 for word in words)
+            lines.append((abs(y - (top + bottom) / 2), max(left - x, 0.0, x - right),
+                          max(bottom - top, 1.0), line))
+        closest_y = min(line[0] for line in lines)
+        candidates = [line for line in lines if line[0] <= closest_y + max(2.0, line[2] * 0.2)]
+        line = min(candidates, key=lambda item: (item[1], item[0]))[3]
+        return min(line, key=lambda i: self._distance_to_word(point, self._words[i]))
+
+    def _select_text_to(self, index: int | None) -> None:
+        if self._text_anchor is None or index is None:
+            return
+        first, last = sorted((self._text_anchor, index))
+        lines: list[list[str]] = []
+        previous_line = None
+        self._selected_rects = []
+        for i in range(first, last + 1):
+            line_id = self._word_line_ids[i]
+            if line_id != previous_line:
+                lines.append([])
+                previous_line = line_id
+            word = self._words[i]
+            lines[-1].append(word.text)
+            self._selected_rects.append(self._word_rect(word))
+        self._selected_text = "\n".join(" ".join(line) for line in lines)
+        self.update()
 
     def _marker_position(self, annotation: object) -> QPointF | None:
         if not self.has_page_geometry:
