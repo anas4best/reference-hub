@@ -1,13 +1,15 @@
 from pathlib import Path
+import os
 import struct
-import subprocess
 import sys
+from types import SimpleNamespace
 
 from PySide6.QtGui import QIcon, QImageReader
 from PySide6.QtWidgets import QApplication
 
 from reference_hub.app_icon import APP_ID, ICON_SIZES, application_icon, assets_directory
 from scripts.install_linux_desktop import desktop_argument, install
+import scripts.install_linux_desktop as linux_installer
 
 
 def test_platform_icon_assets_and_qt_icon(monkeypatch):
@@ -50,3 +52,16 @@ def test_linux_launcher_install_is_idempotent_and_preserves_existing_files(tmp_p
 
 def test_desktop_exec_argument_escapes_special_characters():
     assert desktop_argument('/a b/$c%') == '"/a b/\\\\$c%%"'
+
+
+def test_installer_refreshes_stale_existing_icon_cache(tmp_path, monkeypatch):
+    install(tmp_path, sys.executable)
+    cache = tmp_path / "icons" / "hicolor" / "icon-theme.cache"
+    cache.write_bytes(b"old cache")
+    os.utime(cache, (1, 1))
+    calls = []
+    monkeypatch.setattr(linux_installer.shutil, "which", lambda name: "/usr/bin/gtk-update-icon-cache")
+    monkeypatch.setattr(linux_installer.subprocess, "run",
+                        lambda args, **kwargs: calls.append(args) or SimpleNamespace(returncode=0))
+    install(tmp_path, sys.executable)
+    assert calls == [["/usr/bin/gtk-update-icon-cache", "--force", "--ignore-theme-index", str(cache.parent)]]
