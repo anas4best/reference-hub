@@ -28,6 +28,10 @@ The SQLite library is created automatically in the user's application-data direc
 - Read PDFs in the app with page navigation and zoom.
 - Toggle Full Screen from the reader toolbar; use the visible exit button or Esc to leave it.
 - Save and restore the last page for each reference.
+- Open **Study** in the reader for the document’s Contents, Bookmarks and Search tabs. The same button is available in Full Screen.
+- Expand the Contents tree and select an entry to jump to its PDF page. PDFs without a built-in outline show an empty-state message.
+- In Bookmarks, save the current page, select a bookmark to visit it, or remove the selected bookmark. Bookmarks are independent of automatic reading progress.
+- Search the open PDF from the Search tab or with **Ctrl+F**. Select a result or use the previous and next result buttons. Matches are highlighted on the page while search results are available.
 - Drag across selectable PDF text, then use **Annotate** to add yellow, green, or blue highlights, underlines, and text-attached notes.
 - Add notes to a page or drag a rectangle to attach a note to a diagram or equation.
 - Review, navigate to, edit, recolor, or remove annotations in the reader's Annotations panel.
@@ -39,6 +43,8 @@ The SQLite library is created automatically in the user's application-data direc
 - Adding the same resolved PDF path twice is rejected with the existing library title; separate files may share a title.
 
 Annotations and reading progress are saved in SQLite, scoped by the library reference ID. Annotation rectangles use PDF page coordinates, and the original PDF is never modified. Text selection requires extractable PDF text; scanned image-only pages can still receive page or area notes but don't support text highlights without OCR.
+
+Bookmarks are stored per reference in the `bookmarks` table. The table is created automatically when an existing library is opened. Search uses the PDF’s extracted text and highlights matching word bounds. Contents requires PyMuPDF. Search can also use the existing Poppler fallback, which may be slower on large PDFs. Image-only pages require OCR before their text can be searched.
 
 Password-protected PDFs prompt for a password when opened. Encrypted documents that cannot be authenticated, missing files, and unreadable PDFs show a clear error in the app.
 

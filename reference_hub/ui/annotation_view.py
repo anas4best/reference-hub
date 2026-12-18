@@ -40,6 +40,8 @@ class AnnotationPageLabel(QLabel):
         self._word_line_ids: list[int] = []
         self._text_anchor: int | None = None
         self._annotations: list[object] = []
+        self._search_matches: list = []
+        self._active_search_match: int | None = None
         self._selection_mode = "text"
         self._drag_start: QPointF | None = None
         self._drag_end: QPointF | None = None
@@ -72,6 +74,11 @@ class AnnotationPageLabel(QLabel):
 
     def set_annotations(self, annotations: Iterable[object]) -> None:
         self._annotations = list(annotations)
+        self.update()
+
+    def set_search_matches(self, matches: list, active: int | None = None) -> None:
+        self._search_matches = matches
+        self._active_search_match = active
         self.update()
 
     def set_area_selection_mode(self) -> None:
@@ -235,6 +242,11 @@ class AnnotationPageLabel(QLabel):
             return
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        for index, positions in enumerate(self._search_matches):
+            color = QColor("#ff963d" if index == self._active_search_match else "#ffe36e")
+            color.setAlpha(155 if index == self._active_search_match else 85)
+            for rect in self._highlight_regions(positions):
+                painter.fillRect(self._page_rect_to_widget(rect), color)
         for annotation in self._annotations:
             kind = getattr(annotation, "kind", "")
             positions = getattr(annotation, "positions", []) or []

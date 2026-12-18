@@ -20,6 +20,7 @@ from PySide6.QtWidgets import (
     QInputDialog,
     QLabel,
     QLineEdit,
+    QListWidget,
     QMainWindow,
     QMenu,
     QMessageBox,
@@ -31,6 +32,7 @@ from PySide6.QtWidgets import (
     QStackedWidget,
     QToolButton,
     QTextEdit,
+    QTreeWidget,
     QVBoxLayout,
     QWidget,
 )
@@ -39,6 +41,7 @@ from reference_hub.app_icon import application_icon
 from reference_hub.database import Annotation, LibraryDatabase, Reference
 from reference_hub.services.pdf_service import PageTextGeometry, PdfDocument, PdfError
 from reference_hub.ui.annotation_view import AnnotationPageLabel
+from reference_hub.ui.reader_study_panel import ReaderStudyPanel
 
 
 COLORS = {
@@ -372,6 +375,10 @@ class MainWindow(QMainWindow):
         self._annotations_panel: QFrame | None = None
         self._annotations_list_layout: QVBoxLayout | None = None
         self._annotations_toggle: QToolButton | None = None
+        self._study_panel: ReaderStudyPanel | None = None
+        self._study_toggle: QToolButton | None = None
+        self._fullscreen_study_toggle: QToolButton | None = None
+        self._search_target: tuple[int, tuple] | None = None
         self._annotation_action_button: QToolButton | None = None
         self._annotation_tool_bar: QFrame | None = None
         self._annotation_tool_buttons: dict[str, QToolButton] = {}
@@ -582,6 +589,11 @@ class MainWindow(QMainWindow):
         enabled = not self._focus_is_text_input()
         for shortcut in getattr(self, "_reader_shortcuts", []):
             shortcut.setEnabled(enabled)
+        if isinstance(QApplication.focusWidget(), (QTreeWidget, QListWidget)):
+            for name in ("_shortcut_page_right", "_shortcut_page_left", "_shortcut_page_down", "_shortcut_page_up"):
+                shortcut = getattr(self, name, None)
+                if shortcut:
+                    shortcut.setEnabled(False)
 
     def _run_reader_shortcut(self, callback) -> None:
         if self._focus_is_text_input():
@@ -590,7 +602,12 @@ class MainWindow(QMainWindow):
 
     def _focus_search(self) -> None:
         if self.current_page == "reader":
-            self._navigate("library")
+            if self._study_panel and self._study_toggle:
+                self._study_toggle.setChecked(True)
+                self._study_panel.tabs.setCurrentIndex(2)
+                self._study_panel.query.setFocus()
+                self._study_panel.query.selectAll()
+            return
         self.search_input.setFocus()
         self.search_input.selectAll()
 
@@ -1119,6 +1136,12 @@ class MainWindow(QMainWindow):
         annotate.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
         self._annotation_action_button = annotate
         tools.addWidget(annotate)
+        self._study_toggle = QToolButton()
+        self._study_toggle.setText("Study")
+        self._study_toggle.setToolTip("Contents, bookmarks and PDF search (Ctrl+F)")
+        self._study_toggle.setCheckable(True)
+        self._study_toggle.toggled.connect(self._toggle_study_panel)
+        tools.addWidget(self._study_toggle)
         annotations_toggle = QToolButton()
         annotations_toggle.setText("Annotations")
         annotations_toggle.setToolTip("Review annotations for this reference")
@@ -1167,6 +1190,12 @@ class MainWindow(QMainWindow):
         reset_full.setToolTip("Reset zoom to 100% (Ctrl+0)")
         reset_full.clicked.connect(lambda: self._set_zoom(100))
         fullscreen_layout.addWidget(reset_full)
+        self._fullscreen_study_toggle = QToolButton()
+        self._fullscreen_study_toggle.setText("Study")
+        self._fullscreen_study_toggle.setToolTip("Contents, bookmarks and PDF search")
+        self._fullscreen_study_toggle.setCheckable(True)
+        self._fullscreen_study_toggle.toggled.connect(self._toggle_study_panel)
+        fullscreen_layout.addWidget(self._fullscreen_study_toggle)
         fullscreen_layout.addStretch(1)
         exit_fullscreen = QPushButton("Exit Full Screen  ·  Esc")
         exit_fullscreen.setObjectName("quietButton")
@@ -1210,6 +1239,14 @@ class MainWindow(QMainWindow):
         self._annotations_panel = self._build_annotations_panel()
         self._annotations_panel.hide()
         reader_content_layout.addWidget(self._annotations_panel)
+        self._study_panel = ReaderStudyPanel(self.database, reference.id, self.active_document)
+        self._study_panel.set_current_page(self.active_page)
+        self._study_panel.close_button.clicked.connect(lambda: self._toggle_study_panel(False))
+        self._study_panel.goToPage.connect(self._go_to_study_page)
+        self._study_panel.searchMatch.connect(self._search_match_activated)
+        self._study_panel.matchesChanged.connect(self._sync_search_overlay)
+        self._study_panel.hide()
+        reader_content_layout.addWidget(self._study_panel)
         viewer_layout.addWidget(reader_content, 1)
         layout.addWidget(viewer_shell, 1)
         self._render_current_page()
@@ -1482,9 +1519,53 @@ class MainWindow(QMainWindow):
         return panel
 
     def _toggle_annotations_panel(self, show: bool) -> None:
+        if show:
+            self._toggle_study_panel(False)
         if self._annotations_panel:
             self._annotations_panel.setVisible(show)
         self._refresh_annotations_panel()
+
+    def _toggle_study_panel(self, show: bool) -> None:
+        if not self._study_panel:
+            return
+        for button in (self._study_toggle, self._fullscreen_study_toggle):
+            if button:
+                button.blockSignals(True)
+                button.setChecked(show)
+                button.blockSignals(False)
+        if show and self._annotations_toggle and self._annotations_toggle.isChecked():
+            self._annotations_toggle.setChecked(False)
+        self._study_panel.setVisible(show)
+        if show:
+            self._study_panel.activate()
+
+    def _go_to_study_page(self, page: int) -> None:
+        if page != self.active_page:
+            self._set_page(page)
+
+    def _search_match_activated(self, match: dict) -> None:
+        page = match["page"]
+        if page != self.active_page:
+            self._set_page(page)
+        if match["positions"]:
+            self._search_target = (page, tuple(match["positions"][0]))
+            if self._reader_image and self._reader_image.has_page_geometry:
+                QTimer.singleShot(0, self._scroll_to_search_match)
+
+    def _sync_search_overlay(self) -> None:
+        if self._reader_image and self._study_panel:
+            matches, active = self._study_panel.page_matches(self.active_page)
+            self._reader_image.set_search_matches(matches, active)
+
+    def _scroll_to_search_match(self) -> None:
+        if not self._search_target or not self._reader_image or not self._reader_area:
+            return
+        page, rect = self._search_target
+        if page != self.active_page or not self._reader_image.has_page_geometry:
+            return
+        point = self._reader_image._page_rect_to_widget(rect).center()
+        self._reader_area.ensureVisible(round(point.x()), round(point.y()), 40, 80)
+        self._search_target = None
 
     def _refresh_annotations_panel(self) -> None:
         layout = self._annotations_list_layout
@@ -1976,6 +2057,9 @@ class MainWindow(QMainWindow):
         self._reader_image.set_page_geometry(
             geometry if isinstance(geometry, PageTextGeometry) else None
         )
+        self._sync_search_overlay()
+        if self._search_target:
+            QTimer.singleShot(0, self._scroll_to_search_match)
         if self.active_reference:
             try:
                 self._reader_image.set_annotations(
@@ -2087,7 +2171,10 @@ class MainWindow(QMainWindow):
         if not self.active_reference:
             return
         self._zoom_anchor = None
+        self._search_target = None
         self.active_page = max(1, min(self.page_total, page))
+        if self._study_panel:
+            self._study_panel.set_current_page(self.active_page)
         try:
             self.database.save_progress(self.active_reference.id, self.active_page)
         except Exception as error:
@@ -2147,6 +2234,10 @@ class MainWindow(QMainWindow):
 
     def _release_document(self) -> None:
         self._render_generation += 1
+        if self._study_panel:
+            self._study_panel.stop()
+        self._study_panel = None
+        self._search_target = None
         if self.active_reference and self.active_page >= 1:
             try:
                 self.database.save_progress(self.active_reference.id, self.active_page)

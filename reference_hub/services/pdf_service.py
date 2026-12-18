@@ -120,6 +120,12 @@ class PdfDocument:
     def page_count(self) -> int:
         return self._page_count
 
+    def study_request(self) -> dict[str, object]:
+        """Arguments for a separate study worker, including any in-memory password."""
+        if self._closed:
+            raise PdfError("This PDF is no longer open. Reopen the reference and try again.")
+        return {"path": str(self._path), "password": self._password}
+
     def render(self, page_number: int, zoom_percent: int) -> QImage:
         if self._closed:
             raise PdfError("This PDF is no longer open. Reopen the reference and try again.")

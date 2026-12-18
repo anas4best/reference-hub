@@ -116,6 +116,12 @@ class LibraryDatabase:
                     last_page INTEGER NOT NULL DEFAULT 1 CHECK(last_page >= 1),
                     updated_at TEXT NOT NULL
                 );
+                CREATE TABLE IF NOT EXISTS bookmarks (
+                    reference_id INTEGER NOT NULL REFERENCES library_references(id) ON DELETE CASCADE,
+                    page_number INTEGER NOT NULL CHECK(page_number >= 1),
+                    created_at TEXT NOT NULL,
+                    PRIMARY KEY(reference_id, page_number)
+                );
                 CREATE TABLE IF NOT EXISTS annotations (
                     id INTEGER PRIMARY KEY,
                     reference_id INTEGER NOT NULL REFERENCES library_references(id) ON DELETE CASCADE,
@@ -329,6 +335,27 @@ class LibraryDatabase:
                      last_page = excluded.last_page, updated_at = excluded.updated_at""",
                 (reference_id, max(1, page), now),
             )
+
+    def list_bookmarks(self, reference_id: int) -> list[int]:
+        with self._connect() as connection:
+            rows = connection.execute(
+                "SELECT page_number FROM bookmarks WHERE reference_id = ? ORDER BY page_number", (reference_id,)
+            ).fetchall()
+        return [row["page_number"] for row in rows]
+
+    def add_bookmark(self, reference_id: int, page: int) -> bool:
+        if page < 1:
+            raise ValueError("Bookmark page must be at least 1.")
+        with self._connect() as connection:
+            cursor = connection.execute(
+                "INSERT OR IGNORE INTO bookmarks(reference_id, page_number, created_at) VALUES (?, ?, ?)",
+                (reference_id, page, utc_now()),
+            )
+            return cursor.rowcount == 1
+
+    def remove_bookmark(self, reference_id: int, page: int) -> None:
+        with self._connect() as connection:
+            connection.execute("DELETE FROM bookmarks WHERE reference_id = ? AND page_number = ?", (reference_id, page))
 
     @staticmethod
     def _positions_json(

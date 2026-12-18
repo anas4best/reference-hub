@@ -11,6 +11,10 @@ from reference_hub.ui.main_window import MainWindow
 
 
 def main() -> int:
+    if "--pdf-study-worker" in sys.argv:
+        from reference_hub.services.pdf_study_worker import main as worker_main
+
+        return worker_main()
     set_windows_app_id()
     app = QApplication(sys.argv)
     app.setApplicationName("Reference Hub")
