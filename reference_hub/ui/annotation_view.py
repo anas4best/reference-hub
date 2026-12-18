@@ -9,6 +9,7 @@ from PySide6.QtGui import QColor, QMouseEvent, QPainter, QPainterPath, QPen
 from PySide6.QtWidgets import QLabel, QToolTip
 
 from reference_hub.services.pdf_service import PageTextGeometry, PdfWord
+from reference_hub.services.highlight_geometry import uncovered_parts, visible_regions
 
 
 ANNOTATION_TINTS = {
@@ -39,6 +40,7 @@ class AnnotationPageLabel(QLabel):
         self._word_line_ids: list[int] = []
         self._text_anchor: int | None = None
         self._annotations: list[object] = []
+        self._visible_highlights: list = []
         self._search_matches: list = []
         self._active_search_match: int | None = None
         self._selection_mode = "text"
@@ -73,6 +75,11 @@ class AnnotationPageLabel(QLabel):
 
     def set_annotations(self, annotations: Iterable[object]) -> None:
         self._annotations = list(annotations)
+        self._visible_highlights = visible_regions([
+            (getattr(annotation, "color", None) or "yellow",
+             self._highlight_regions(getattr(annotation, "positions", []) or []))
+            for annotation in self._annotations if getattr(annotation, "kind", "") == "highlight"
+        ])
         self.update()
 
     def set_search_matches(self, matches: list, active: int | None = None) -> None:
@@ -246,15 +253,22 @@ class AnnotationPageLabel(QLabel):
             color.setAlpha(155 if index == self._active_search_match else 85)
             for rect in self._highlight_regions(positions):
                 painter.fillRect(self._page_rect_to_widget(rect), color)
+        highlights = list(self._visible_highlights)
+        if self._active_tool == "highlight" and self._selected_rects:
+            covered = [rect for _, rect in highlights]
+            for rect in self._highlight_regions(self._selected_rects):
+                parts = uncovered_parts(rect, covered)
+                highlights.extend((self._active_color, part) for part in parts)
+                covered.extend(parts)
+        for name, rect in highlights:
+            color = QColor(ANNOTATION_TINTS.get(name, "#ffe36e"))
+            color.setAlpha(100)
+            painter.fillRect(self._page_rect_to_widget(rect), color)
+
         for annotation in self._annotations:
             kind = getattr(annotation, "kind", "")
             positions = getattr(annotation, "positions", []) or []
-            if kind == "highlight":
-                color = QColor(ANNOTATION_TINTS.get(getattr(annotation, "color", None), "#ffe36e"))
-                color.setAlpha(100)
-                for rect in self._highlight_regions(positions):
-                    painter.fillRect(self._page_rect_to_widget(rect), color)
-            elif kind == "underline":
+            if kind == "underline":
                 color = QColor(ANNOTATION_TINTS.get(getattr(annotation, "color", None), "#f18ea5"))
                 color.setAlpha(235)
                 painter.setPen(QPen(color, 2.0))
@@ -289,7 +303,7 @@ class AnnotationPageLabel(QLabel):
                     painter.drawLine(QPointF(marker.x() - 2, marker.y()), QPointF(marker.x() + 2, marker.y()))
                     painter.drawLine(QPointF(marker.x() - 2, marker.y() + 2), QPointF(marker.x() + 2, marker.y() + 2))
 
-        for rect in self._highlight_regions(self._selected_rects):
+        for rect in self._highlight_regions(self._selected_rects if self._active_tool != "highlight" else []):
             mapped = self._page_rect_to_widget(rect)
             tint = QColor(ANNOTATION_TINTS.get(self._active_color, "#ffe36e")
                           if self._active_tool == "highlight" else "#6f91ff")

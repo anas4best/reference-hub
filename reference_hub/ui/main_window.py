@@ -42,6 +42,7 @@ from PySide6.QtWidgets import (
 from reference_hub.app_icon import application_icon
 from reference_hub.database import Annotation, LibraryDatabase, Reference
 from reference_hub.services.pdf_service import PageTextGeometry, PdfDocument, PdfError
+from reference_hub.services.highlight_geometry import uncovered_parts
 from reference_hub.services.personal_notes import NoteStore
 from reference_hub.services.reading_analytics import AnalyticsStore, ReadingTracker
 from reference_hub.ui.analytics_page import AnalyticsPage
@@ -1995,9 +1996,31 @@ class MainWindow(QMainWindow):
         if not self._selected_text or not self._selected_rects:
             self.statusBar().showMessage("Drag across PDF text first, then choose Annotate.", 5000)
             return
-        self._annotation_saved(
-            "highlight", self._selected_text, self._selected_text, color, self._selected_rects
-        )
+        try:
+            highlights = [item for item in self.database.list_annotations(self.active_reference.id, self.active_page)
+                          if item.kind == "highlight"] if self.active_reference else []
+        except Exception as error:
+            QMessageBox.warning(self, "Highlight not saved", str(error))
+            return
+        covered = [rect for item in highlights for rect in item.positions]
+        positions, selected_indices = [], []
+        for index, rect in enumerate(self._selected_rects):
+            parts = uncovered_parts(rect, covered)
+            if parts:
+                positions.extend(parts)
+                selected_indices.append(index)
+                covered.extend(parts)
+        if not positions:
+            if self._reader_image:
+                self._reader_image.clear_selection()
+            self._selected_text, self._selected_rects = "", []
+            self.statusBar().showMessage("Text already highlighted. Change its color in Annotations.", 5000)
+            return
+        words = self._selected_text.split()
+        text = (" ".join(words[i] for i in selected_indices)
+                if len(words) == len(self._selected_rects) and len(selected_indices) < len(words)
+                else self._selected_text)
+        self._annotation_saved("highlight", text, text, color, positions)
 
     def _save_underline(self) -> None:
         if not self._selected_text or not self._selected_rects:

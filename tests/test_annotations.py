@@ -14,6 +14,7 @@ from PySide6.QtWidgets import QApplication
 
 from reference_hub.database import LibraryDatabase
 from reference_hub.services.pdf_service import PageTextGeometry, PdfDocument, PdfWord, engine_available
+from reference_hub.services.highlight_geometry import subtract_rect, visible_regions
 import reference_hub.services.pdf_service as pdf_service
 from reference_hub.ui.annotation_view import AnnotationPageLabel
 import reference_hub.ui.main_window as main_window
@@ -120,6 +121,109 @@ def wait_for_render(window: main_window.MainWindow, app: QApplication, expected_
     timeout.stop()
     app.processEvents()
     assert done["value"], f"page {expected_page} was not rendered with geometry"
+
+
+def render_label(label: AnnotationPageLabel) -> QImage:
+    image = QImage(label.size(), QImage.Format.Format_RGB32)
+    image.fill(QColor("white"))
+    label.render(image)
+    return image
+
+
+def test_highlight_geometry_never_paints_an_overlap_twice() -> None:
+    assert subtract_rect((0, 0, 10, 10), (2, 2, 8, 8)) == [
+        (0, 0, 10, 2), (0, 8, 10, 10), (0, 2, 2, 8), (8, 2, 10, 8)
+    ]
+    regions = visible_regions([
+        ("yellow", [(0, 0, 10, 10)]),
+        ("green", [(5, 0, 15, 10)]),
+        ("green", [(5, 0, 15, 10)]),
+    ])
+    assert sorted(regions) == [("green", (5, 0, 15, 10)), ("yellow", (0, 0, 5, 10))]
+    for index, (_, (x0, y0, x1, y1)) in enumerate(regions):
+        for _, (a0, b0, a1, b1) in regions[index + 1:]:
+            assert min(x1, a1) <= max(x0, a0) or min(y1, b1) <= max(y0, b0)
+
+
+def test_repeated_highlights_do_not_darken_real_pdf(tmp_path: Path, monkeypatch, annotation_qapp) -> None:
+    source = make_pdf(tmp_path / "Study.pdf", [
+        (300, 400, b"BT /F1 18 Tf 40 330 Td (State space representation) Tj 0 -24 Td (Control system model) Tj ET"),
+        (300, 400, b"BT /F1 18 Tf 40 330 Td (Second page) Tj ET"),
+    ])
+    digest = hashlib.sha256(source.read_bytes()).hexdigest()
+    database_path = tmp_path / "library.sqlite3"
+    database = LibraryDatabase(database_path)
+    reference_id = database.add_reference("Study", source, database.categories()[0]["id"])
+    monkeypatch.setattr(main_window, "LibraryDatabase", lambda: LibraryDatabase(database_path))
+    window = main_window.MainWindow()
+    window.show()
+    try:
+        window._open_reference(reference_id)
+        wait_for_render(window, annotation_qapp, 1)
+        window._set_annotation_tool("highlight")
+        label = window._reader_image
+        words = window.active_document.text_geometry(1).words
+        assert [word.text for word in words] == ["State", "space", "representation", "Control", "system", "model"]
+
+        def center(word):
+            return label._page_point_to_widget(((word.x0 + word.x1) / 2, (word.y0 + word.y1) / 2))
+
+        def select(first, last):
+            send_drag(label, center(words[first]), center(words[last]), annotation_qapp)
+
+        select(0, 0)
+        assert len(database.list_annotations(reference_id, 1)) == 1
+        baseline = render_label(label)
+        for _ in range(4):
+            select(0, 0)
+            assert len(database.list_annotations(reference_id, 1)) == 1
+            assert render_label(label) == baseline
+
+        # Legacy duplicate layers must also render exactly once.
+        saved = database.list_annotations(reference_id, 1)[0]
+        label.set_annotations([saved, saved])
+        assert render_label(label) == baseline
+        label.set_annotations([saved])
+
+        window._set_annotation_color("green")
+        select(0, 0)
+        assert len(database.list_annotations(reference_id, 1)) == 1
+        assert render_label(label) == baseline
+        select(0, 2)
+        select(1, 5)
+        highlights = database.list_annotations(reference_id, 1)
+        assert len(highlights) == 3
+        assert [item.color for item in highlights] == ["yellow", "green", "green"]
+        for index, item in enumerate(highlights):
+            for other in highlights[index + 1:]:
+                for a in item.positions:
+                    for b in other.positions:
+                        assert min(a[2], b[2]) <= max(a[0], b[0]) or min(a[3], b[3]) <= max(a[1], b[1])
+        before_navigation = render_label(label)
+        window._set_page(2)
+        wait_for_render(window, annotation_qapp, 2)
+        window._set_page(1)
+        wait_for_render(window, annotation_qapp, 1)
+        assert render_label(window._reader_image) == before_navigation
+        window._set_zoom(150)
+        wait_for_render(window, annotation_qapp, 1)
+        assert window._reader_image._visible_highlights
+        assert len(database.list_annotations(reference_id, 1)) == 3
+    finally:
+        window.close()
+        window._render_pool.waitForDone(8_000)
+
+    reopened = main_window.MainWindow()
+    reopened.show()
+    try:
+        reopened._open_reference(reference_id)
+        wait_for_render(reopened, annotation_qapp, 1)
+        assert len(reopened._reader_image._visible_highlights) > 0
+        assert len(reopened.database.list_annotations(reference_id, 1)) == 3
+        assert hashlib.sha256(source.read_bytes()).hexdigest() == digest
+    finally:
+        reopened.close()
+        reopened._render_pool.waitForDone(8_000)
 
 
 def test_poppler_page_geometry_and_image_rendering_for_real_local_pdf(tmp_path: Path) -> None:
