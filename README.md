@@ -134,3 +134,11 @@ See [Windows testing](docs/windows-testing.md) for the manual verification check
 python -m pip install -r requirements-dev.txt
 python -m pytest -q
 ```
+
+## License
+
+Reference Hub's source code is licensed under the [GNU General Public License v3.0](LICENSE) (GPL-3.0-only).
+
+Dependencies retain their own licenses. [PyMuPDF](https://pymupdf.io/licensing) is available under AGPLv3 or a commercial license. When distributing a build that uses the AGPL version, comply with its terms as well. GPLv3 section 13 addresses combinations with AGPLv3 software. [Qt for Python](https://doc.qt.io/qtforpython-6/commercial/index.html) is available under LGPL/GPL or commercial terms.
+
+Before publishing binary releases, review the applicable dependency licenses, notices, and corresponding-source requirements.
