@@ -5,7 +5,7 @@ from __future__ import annotations
 from dataclasses import replace
 from pathlib import Path
 from PySide6.QtCore import QByteArray, QObject, QEvent, QRunnable, QSize, QThreadPool, QTimer, Qt, Signal
-from PySide6.QtGui import QIcon, QImage, QKeySequence, QPixmap, QShortcut
+from PySide6.QtGui import QIcon, QImage, QKeySequence, QPixmap, QShortcut, QWheelEvent
 from PySide6.QtWidgets import (
     QAbstractSpinBox,
     QApplication,
@@ -323,6 +323,26 @@ class ReferenceDialog(QDialog):
     @property
     def category_id(self) -> int:
         return int(self.category_combo.currentData())
+
+
+MIN_READER_ZOOM = 60
+MAX_READER_ZOOM = 200
+READER_ZOOM_STEP = 10
+
+
+class ReaderScrollArea(QScrollArea):
+    """Handle zoom gestures over the viewport as well as over the page image."""
+
+    zoomRequested = Signal(int)
+
+    def wheelEvent(self, event: QWheelEvent) -> None:  # noqa: N802
+        if event.modifiers() & Qt.KeyboardModifier.ControlModifier:
+            delta = event.angleDelta().y()
+            if delta:
+                self.zoomRequested.emit(READER_ZOOM_STEP if delta > 0 else -READER_ZOOM_STEP)
+            event.accept()
+            return
+        super().wheelEvent(event)
 
 
 class PdfRenderSignals(QObject):
@@ -1205,22 +1225,25 @@ class MainWindow(QMainWindow):
         tools.addWidget(divider)
         zoom_out = QToolButton()
         zoom_out.setText("−")
+        zoom_out.setAccessibleName("Zoom out")
         zoom_out.setToolTip("Zoom out (Ctrl+Minus)")
-        zoom_out.clicked.connect(lambda: self._set_zoom(self.zoom_percent - 10))
+        zoom_out.clicked.connect(lambda: self._set_zoom(self.zoom_percent - READER_ZOOM_STEP))
         tools.addWidget(zoom_out)
         self.zoom_combo = QComboBox()
         self.zoom_combo.addItems(["60%", "75%", "90%", "100%", "110%", "125%", "150%", "175%", "200%"])
         self.zoom_combo.setFixedWidth(98)
-        self.zoom_combo.setCurrentText(f"{self.zoom_percent}%")
+        self.zoom_combo.setAccessibleName("Zoom percentage")
+        self._sync_zoom_combo()
         self.zoom_combo.currentTextChanged.connect(self._zoom_selected)
         tools.addWidget(self.zoom_combo)
         zoom_in = QToolButton()
         zoom_in.setText("+")
+        zoom_in.setAccessibleName("Zoom in")
         zoom_in.setToolTip("Zoom in (Ctrl+Plus)")
-        zoom_in.clicked.connect(lambda: self._set_zoom(self.zoom_percent + 10))
+        zoom_in.clicked.connect(lambda: self._set_zoom(self.zoom_percent + READER_ZOOM_STEP))
         tools.addWidget(zoom_in)
         reset_zoom = QToolButton()
-        reset_zoom.setText("100%")
+        reset_zoom.setText("Reset")
         reset_zoom.setToolTip("Reset zoom to 100% (Ctrl+0)")
         reset_zoom.clicked.connect(lambda: self._set_zoom(100))
         tools.addWidget(reset_zoom)
@@ -1270,7 +1293,7 @@ class MainWindow(QMainWindow):
         zoom_out_full = QToolButton()
         zoom_out_full.setText("−")
         zoom_out_full.setToolTip("Zoom out (Ctrl+Minus)")
-        zoom_out_full.clicked.connect(lambda: self._set_zoom(self.zoom_percent - 10))
+        zoom_out_full.clicked.connect(lambda: self._set_zoom(self.zoom_percent - READER_ZOOM_STEP))
         fullscreen_layout.addWidget(zoom_out_full)
         self._fullscreen_zoom_label = QLabel(f"{self.zoom_percent}%")
         self._fullscreen_zoom_label.setProperty("role", "small")
@@ -1278,7 +1301,7 @@ class MainWindow(QMainWindow):
         zoom_in_full = QToolButton()
         zoom_in_full.setText("+")
         zoom_in_full.setToolTip("Zoom in (Ctrl+Plus)")
-        zoom_in_full.clicked.connect(lambda: self._set_zoom(self.zoom_percent + 10))
+        zoom_in_full.clicked.connect(lambda: self._set_zoom(self.zoom_percent + READER_ZOOM_STEP))
         fullscreen_layout.addWidget(zoom_in_full)
         reset_full = QToolButton()
         reset_full.setText("Reset")
@@ -1308,7 +1331,8 @@ class MainWindow(QMainWindow):
         reader_content_layout = QHBoxLayout(reader_content)
         reader_content_layout.setContentsMargins(0, 0, 0, 0)
         reader_content_layout.setSpacing(8)
-        self._reader_area = QScrollArea()
+        self._reader_area = ReaderScrollArea()
+        self._reader_area.zoomRequested.connect(lambda delta: self._set_zoom(self.zoom_percent + delta))
         self._reader_area.setWidgetResizable(False)
         self._reader_area.setAlignment(Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignTop)
         self._reader_area.setFrameShape(QFrame.Shape.NoFrame)
@@ -2242,23 +2266,32 @@ class MainWindow(QMainWindow):
                 self._reader_area.verticalScrollBar().setValue(0)
 
     def _set_zoom(self, value: int) -> None:
-        target = max(60, min(200, value))
+        target = max(MIN_READER_ZOOM, min(MAX_READER_ZOOM, value))
         if target == self.zoom_percent:
             return
         self._capture_zoom_anchor()
         self.zoom_percent = target
         if hasattr(self, "zoom_combo"):
-            text = f"{self.zoom_percent}%"
-            index = self.zoom_combo.findText(text)
-            if index < 0:
-                self.zoom_combo.addItem(text)
-                index = self.zoom_combo.findText(text)
-            self.zoom_combo.blockSignals(True)
-            self.zoom_combo.setCurrentIndex(index)
-            self.zoom_combo.blockSignals(False)
+            self._sync_zoom_combo()
         if self._fullscreen_zoom_label:
             self._fullscreen_zoom_label.setText(f"{self.zoom_percent}%")
         self._render_current_page()
+
+    def _sync_zoom_combo(self) -> None:
+        text = f"{self.zoom_percent}%"
+        blocked = self.zoom_combo.blockSignals(True)
+        try:
+            index = self.zoom_combo.findText(text)
+            if index < 0:
+                index = self.zoom_combo.count()
+                for i in range(self.zoom_combo.count()):
+                    if int(self.zoom_combo.itemText(i).rstrip("%")) > self.zoom_percent:
+                        index = i
+                        break
+                self.zoom_combo.insertItem(index, text)
+            self.zoom_combo.setCurrentIndex(index)
+        finally:
+            self.zoom_combo.blockSignals(blocked)
 
     def _capture_zoom_anchor(self) -> None:
         if self._zoom_anchor is not None or not self._reader_area or not self._reader_image:
@@ -2266,14 +2299,16 @@ class MainWindow(QMainWindow):
         pixmap = self._reader_image.pixmap()
         if not pixmap or pixmap.isNull():
             return
-        viewport = self._reader_area.viewport().size()
-        horizontal = self._reader_area.horizontalScrollBar()
-        vertical = self._reader_area.verticalScrollBar()
-        page_width = max(1, self._reader_area.widget().width())
-        page_height = max(1, self._reader_area.widget().height())
+        viewport = self._reader_area.viewport()
+        host = self._reader_area.widget()
+        if not host:
+            return
+        center = host.mapFrom(viewport, viewport.rect().center())
+        page_width = max(1, host.width())
+        page_height = max(1, host.height())
         self._zoom_anchor = (
-            min(1.0, max(0.0, (horizontal.value() + viewport.width() / 2) / page_width)),
-            min(1.0, max(0.0, (vertical.value() + viewport.height() / 2) / page_height)),
+            min(1.0, max(0.0, center.x() / page_width)),
+            min(1.0, max(0.0, center.y() / page_height)),
         )
 
     def _restore_zoom_anchor(self) -> None:
@@ -2293,14 +2328,7 @@ class MainWindow(QMainWindow):
     def _zoom_selected(self, text: str) -> None:
         if text.endswith("%"):
             try:
-                target = max(60, min(200, int(text[:-1])))
-                if target == self.zoom_percent:
-                    return
-                self._capture_zoom_anchor()
-                self.zoom_percent = target
-                if self._fullscreen_zoom_label:
-                    self._fullscreen_zoom_label.setText(f"{self.zoom_percent}%")
-                self._render_current_page()
+                self._set_zoom(int(text[:-1]))
             except ValueError:
                 pass
 

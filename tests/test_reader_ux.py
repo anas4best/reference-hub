@@ -13,6 +13,7 @@ from PySide6.QtWidgets import QApplication, QInputDialog, QLineEdit
 
 from reference_hub.database import LibraryDatabase
 from reference_hub.services.pdf_service import PageTextGeometry, PdfWord
+from reference_hub.services.pdf_service import fitz
 import reference_hub.ui.main_window as main_window
 
 
@@ -275,18 +276,20 @@ def test_zoom_wheel_reset_anchor_and_page_shortcuts_skip_text_inputs(
     area = window._reader_area
     area.verticalScrollBar().setValue(min(240, area.verticalScrollBar().maximum()))
     area.horizontalScrollBar().setValue(min(60, area.horizontalScrollBar().maximum()))
-    viewport = area.viewport().size()
+    viewport = area.viewport()
     host = area.widget()
+    center = host.mapFrom(viewport, viewport.rect().center())
     before = (
-        (area.horizontalScrollBar().value() + viewport.width() / 2) / max(1, host.width()),
-        (area.verticalScrollBar().value() + viewport.height() / 2) / max(1, host.height()),
+        center.x() / max(1, host.width()),
+        center.y() / max(1, host.height()),
     )
     window._set_zoom(150)
     wait_for_render(window, qapp, 2)
     host = area.widget()
+    center = host.mapFrom(viewport, viewport.rect().center())
     after = (
-        (area.horizontalScrollBar().value() + viewport.width() / 2) / max(1, host.width()),
-        (area.verticalScrollBar().value() + viewport.height() / 2) / max(1, host.height()),
+        center.x() / max(1, host.width()),
+        center.y() / max(1, host.height()),
     )
     assert after[0] == pytest.approx(before[0], abs=0.03)
     assert after[1] == pytest.approx(before[1], abs=0.03)
@@ -366,5 +369,75 @@ def test_zoom_wheel_reset_anchor_and_page_shortcuts_skip_text_inputs(
     assert window.zoom_percent == 110 and window.active_page == 2
     window._exit_fullscreen()
     assert window.database.get_reference(ref_id).last_page == 2
+    window.close()
+    window._render_pool.waitForDone(5000)
+
+
+def test_real_pdf_zoom_controls_and_highlight_alignment(tmp_path, monkeypatch, qapp):
+    if fitz is None:
+        pytest.skip("PyMuPDF is required")
+    source = tmp_path / "Zoom sample.pdf"
+    with fitz.open() as document:
+        document.new_page(width=300, height=400).insert_text((40, 80), "State space model")
+        document.new_page(width=500, height=300).insert_text((40, 80), "Second page")
+        document.save(str(source))
+    db_path = tmp_path / "zoom.sqlite3"
+    db = LibraryDatabase(db_path)
+    ref = db.add_reference("Zoom sample", source, db.categories()[0]["id"])
+    monkeypatch.setattr(main_window, "LibraryDatabase", lambda: LibraryDatabase(db_path))
+    window = main_window.MainWindow()
+    window.show()
+    window._open_reference(ref)
+    wait_for_render(window, qapp, 1)
+    word = window._reader_image._words[0]
+    rect = (word.x0, word.y0, word.x1, word.y1)
+    db.add_annotation(ref, 1, "highlight", selected_text=word.text, color="yellow", positions=[rect])
+    window._refresh_current_page_annotations()
+    buttons = window._reader_toolbar.findChildren(main_window.QToolButton)
+    zoom_in = next(b for b in buttons if b.toolTip().startswith("Zoom in"))
+    zoom_out = next(b for b in buttons if b.toolTip().startswith("Zoom out"))
+    reset = next(b for b in buttons if b.toolTip().startswith("Reset zoom"))
+    for button, percent in ((zoom_in, 110), (zoom_out, 100), (zoom_in, 110), (zoom_in, 120)):
+        button.click()
+        wait_for_render(window, qapp, 1)
+        label = window._reader_image
+        assert window.zoom_percent == percent and window.zoom_combo.currentText() == f"{percent}%"
+        assert label.pixmap().width() == round(300 * percent / 100)
+        mapped = label._page_rect_to_widget(rect)
+        assert mapped.x() == pytest.approx(rect[0] * percent / 100, abs=1)
+        assert mapped.width() == pytest.approx((rect[2] - rect[0]) * percent / 100, abs=1)
+        assert label._annotations[0].positions == [rect]
+    for percent in (150, 200):
+        window.zoom_combo.setCurrentText(f"{percent}%")
+        wait_for_render(window, qapp, 1)
+        assert window.zoom_percent == percent
+        assert window._reader_image.pixmap().width() == 300 * percent // 100
+        assert window._reader_image._page_rect_to_widget(rect).x() == pytest.approx(rect[0] * percent / 100, abs=1)
+    window._set_zoom(120)
+    wait_for_render(window, qapp, 1)
+    window._set_page(2)
+    wait_for_render(window, qapp, 2)
+    assert window.zoom_percent == 120 and window._reader_image.pixmap().width() == 600
+    window._set_page(1)
+    wait_for_render(window, qapp, 1)
+    assert window._reader_image._annotations[0].positions == [rect]
+    reset.click()
+    wait_for_render(window, qapp, 1)
+    assert window.zoom_percent == 100 and window.zoom_combo.currentText() == "100%"
+    window._set_zoom(120)
+    wait_for_render(window, qapp, 1)
+    window._close_reader()
+    window._open_reference(ref)
+    wait_for_render(window, qapp, 1)
+    assert window.zoom_combo.currentText() == "120%"
+    viewport = window._reader_area.viewport()
+    wheel = QWheelEvent(
+        QPointF(5, 5), QPointF(viewport.mapToGlobal(QPoint(5, 5))),
+        QPoint(), QPoint(0, -120), Qt.MouseButton.NoButton,
+        Qt.KeyboardModifier.ControlModifier, Qt.ScrollPhase.NoScrollPhase, False,
+    )
+    QApplication.sendEvent(viewport, wheel)
+    wait_for_render(window, qapp, 1)
+    assert window.zoom_percent == 110 and window.zoom_combo.currentText() == "110%"
     window.close()
     window._render_pool.waitForDone(5000)
