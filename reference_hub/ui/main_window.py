@@ -340,6 +340,7 @@ READER_ZOOM_STEP = 10
 NATIVE_PINCH_SENSITIVITY = 1.20
 PAGE_RENDER_CACHE_LIMIT = 128 * 1024 * 1024
 PAGE_PREFETCH_DELAY_MS = 120
+PINCH_PREVIEW_INTERVAL_MS = 16
 
 
 class PageRenderCache:
@@ -667,6 +668,10 @@ class MainWindow(QMainWindow):
         self._zoom_anchor: tuple[float, float, float, float] | None = None
         self._pinch_value: float | None = None
         self._pinch_position = None
+        self._pinch_start_zoom: int | None = None
+        self._pinch_start_displayed_zoom: int | None = None
+        self._pinch_start_display_size: QSize | None = None
+        self._pinch_previewed = False
         self._pinch_render_timer = QTimer(self)
         self._pinch_render_timer.setSingleShot(True)
         self._pinch_render_timer.timeout.connect(self._apply_pinch_zoom)
@@ -2652,6 +2657,11 @@ class MainWindow(QMainWindow):
                 self._start_next_page_prefetch()
             return
 
+        # A gesture is still adjusting the target. Keep the current scaled preview
+        # instead of launching another render for an intermediate zoom value.
+        if self._pinch_value is not None:
+            return
+
         if (generation != self._render_generation or page != self.active_page or zoom != self.zoom_percent
                 or not same_document):
             if self.active_document and self.current_page == "reader":
@@ -2772,6 +2782,9 @@ class MainWindow(QMainWindow):
             self._page_prefetch_timer.start(PAGE_PREFETCH_DELAY_MS)
 
     def _start_next_page_prefetch(self) -> None:
+        if self._pinch_value is not None:
+            self._page_prefetch_queue.clear()
+            return
         if self._render_job_active or not self._page_prefetch_queue:
             return
         if not self.active_document or self.current_page != "reader":
@@ -2792,6 +2805,7 @@ class MainWindow(QMainWindow):
 
     def _schedule_detail_render(self, *args) -> None:
         if (not self._reader_image or not self._reader_area or not self.active_document
+                or self._pinch_value is not None
                 or self.zoom_percent <= DETAIL_ZOOM_THRESHOLD
                 or self._displayed_zoom != self.zoom_percent or self._displayed_page != self.active_page):
             return
@@ -2857,27 +2871,92 @@ class MainWindow(QMainWindow):
             return
         if not math.isfinite(factor) or factor <= 0:
             return
+        if self._pinch_value is None:
+            self._pinch_start_zoom = self.zoom_percent
+            self._pinch_start_displayed_zoom = self._displayed_zoom or self.zoom_percent
+            self._pinch_start_display_size = (
+                self._reader_image.page_display_size() if self._reader_image else QSize()
+            )
+            self._pinch_previewed = False
+            self._capture_zoom_anchor(position)
+            self._cancel_detail_render()
+            self._page_prefetch_timer.stop()
+            self._page_prefetch_queue.clear()
         current = self._pinch_value if self._pinch_value is not None else self.zoom_percent
         self._pinch_value = max(MIN_READER_ZOOM, min(MAX_READER_ZOOM, current * factor))
         self._pinch_position = position
-        # Limit expensive PDF renders while retaining fractional gesture changes.
+        # Preview at display refresh rate; defer PDF work until the gesture settles.
         if not self._pinch_render_timer.isActive():
-            self._pinch_render_timer.start(70)
+            self._pinch_render_timer.start(PINCH_PREVIEW_INTERVAL_MS)
         self._pinch_end_timer.start(250)
 
     def _apply_pinch_zoom(self) -> None:
         self._pinch_render_timer.stop()
         if self._pinch_value is not None:
-            self._set_zoom(round(self._pinch_value), self._pinch_position, from_pinch=True)
+            self._preview_pinch_zoom()
+
+    def _preview_pinch_zoom(self) -> None:
+        if self._pinch_value is None:
+            return
+        target = max(MIN_READER_ZOOM, min(MAX_READER_ZOOM, round(self._pinch_value)))
+        if target == self.zoom_percent:
+            return
+        if self._mode_anchor:
+            self._restore_mode_anchor(self._mode_transition, finish=True)
+            self._mode_transition += 1
+        self._capture_zoom_anchor(self._pinch_position)
+        self.zoom_percent = target
+        if hasattr(self, "zoom_combo"):
+            self._sync_zoom_combo()
+        if self._fullscreen_zoom_label:
+            self._fullscreen_zoom_label.setText(f"{target}%")
+
+        label = self._reader_image
+        pixmap = label.pixmap() if label else None
+        if (label and pixmap and not pixmap.isNull()
+                and self._displayed_page == self.active_page
+                and self._pinch_start_display_size and not self._pinch_start_display_size.isEmpty()):
+            base_zoom = max(1, self._pinch_start_displayed_zoom or self.zoom_percent)
+            scale = target / base_zoom
+            width = max(1, round(self._pinch_start_display_size.width() * scale))
+            height = max(1, round(self._pinch_start_display_size.height() * scale))
+            if width <= 16777215 and height <= 16777215:
+                display_size = QSize(width, height)
+                label.set_display_size(display_size)
+                label.setFixedSize(display_size)
+                self._displayed_zoom = target
+                self._pinch_previewed = True
+                if self._reader_area:
+                    page_host = self._reader_area.widget()
+                    if page_host:
+                        page_host.adjustSize()
+                    self._reader_area.updateGeometry()
+                QTimer.singleShot(0, lambda: self._restore_zoom_anchor(keep=True))
 
     def _end_pinch_zoom(self) -> None:
         self._apply_pinch_zoom()
+        changed = self._pinch_start_zoom is not None and self.zoom_percent != self._pinch_start_zoom
+        previewed = self._pinch_previewed
         self._pinch_value = self._pinch_position = None
+        self._pinch_start_zoom = None
+        self._pinch_start_displayed_zoom = None
+        self._pinch_start_display_size = None
+        self._pinch_previewed = False
+        if changed or previewed:
+            # Reuse the page-render cache where possible, then sharpen the preview.
+            self._render_current_page(keep_current=True)
+        else:
+            self._zoom_anchor = None
+            self._schedule_detail_render()
 
     def _cancel_pinch_zoom(self) -> None:
         self._pinch_render_timer.stop()
         self._pinch_end_timer.stop()
         self._pinch_value = self._pinch_position = None
+        self._pinch_start_zoom = None
+        self._pinch_start_displayed_zoom = None
+        self._pinch_start_display_size = None
+        self._pinch_previewed = False
 
     def _sync_zoom_combo(self) -> None:
         text = f"{self.zoom_percent}%"
@@ -2925,7 +3004,7 @@ class MainWindow(QMainWindow):
             float(point.x()), float(point.y()),
         )
 
-    def _restore_zoom_anchor(self) -> None:
+    def _restore_zoom_anchor(self, *, keep: bool = False) -> None:
         if self._zoom_anchor is None or not self._reader_area:
             return
         fraction_x, fraction_y, viewport_x, viewport_y = self._zoom_anchor
@@ -2939,7 +3018,8 @@ class MainWindow(QMainWindow):
         self._reader_area.verticalScrollBar().setValue(
             round(fraction_y * host.height() - viewport_y)
         )
-        self._zoom_anchor = None
+        if not keep:
+            self._zoom_anchor = None
 
     def _zoom_selected(self, text: str) -> None:
         if text.endswith("%"):

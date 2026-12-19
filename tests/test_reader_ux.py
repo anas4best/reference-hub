@@ -202,6 +202,133 @@ def test_rapid_page_changes_keep_previous_image_and_discard_stale_display(tmp_pa
     window._render_pool.waitForDone(5000)
 
 
+def test_pinch_scales_immediately_and_renders_only_the_final_zoom(tmp_path, monkeypatch, qapp):
+    document = CountingFakeDocument()
+    window, _, _, _, _ = make_reader(tmp_path, monkeypatch, qapp, document)
+    label = window._reader_image
+    original_pixmap_key = label.pixmap().cacheKey()
+    original_size = label.page_display_size()
+    original_render_count = len(document.render_calls)
+    viewport = window._reader_area.viewport()
+    local = QPointF(100, 120)
+
+    def pinch(amount):
+        global_position = QPointF(viewport.mapToGlobal(local.toPoint()))
+        event = QNativeGestureEvent(
+            Qt.NativeGestureType.ZoomNativeGesture,
+            QPointingDevice.primaryPointingDevice(), 2, local, local, global_position,
+            amount, QPointF(),
+        )
+        QApplication.sendEvent(viewport, event)
+
+    pinch(0.08)
+    loop = QEventLoop()
+    poll = QTimer()
+    timeout = QTimer()
+    timeout.setSingleShot(True)
+    poll.timeout.connect(lambda: loop.quit() if window._pinch_previewed else None)
+    timeout.timeout.connect(loop.quit)
+    poll.start(2)
+    timeout.start(300)
+    loop.exec()
+    poll.stop()
+    timeout.stop()
+
+    assert window._pinch_previewed
+    assert window.zoom_percent > 100
+    assert label.pixmap().cacheKey() == original_pixmap_key
+    assert len(document.render_calls) == original_render_count
+    expected_width = round(original_size.width() * window.zoom_percent / 100)
+    assert label.page_display_size().width() == expected_width
+    assert label._page_rect_to_widget((20, 40, 86, 58)).x() == pytest.approx(
+        20 * window.zoom_percent / 100, abs=1
+    )
+
+    pinch(0.05)
+    pinch(0.05)
+    pinch(0.05)
+    loop = QEventLoop()
+    QTimer.singleShot(30, loop.quit)
+    loop.exec()
+    final_zoom = window.zoom_percent
+    assert len(document.render_calls) == original_render_count
+
+    loop = QEventLoop()
+    QTimer.singleShot(280, loop.quit)
+    loop.exec()
+    wait_for_render(window, qapp, 1)
+    assert window.zoom_percent == final_zoom
+    assert document.render_calls.count((1, final_zoom)) == 1
+    assert label.pixmap().width() == 200 * final_zoom // 100
+
+    window._enter_fullscreen()
+    qapp.processEvents()
+    assert window._fullscreen_active
+    fullscreen_render_count = len(document.render_calls)
+    pinch(0.07)
+    loop = QEventLoop()
+    poll = QTimer()
+    timeout = QTimer()
+    timeout.setSingleShot(True)
+    poll.timeout.connect(lambda: loop.quit() if window._pinch_previewed else None)
+    timeout.timeout.connect(loop.quit)
+    poll.start(2)
+    timeout.start(300)
+    loop.exec()
+    poll.stop()
+    timeout.stop()
+    fullscreen_zoom = window.zoom_percent
+    assert fullscreen_zoom > final_zoom
+    assert len(document.render_calls) == fullscreen_render_count
+    loop = QEventLoop()
+    QTimer.singleShot(280, loop.quit)
+    loop.exec()
+    wait_for_render(window, qapp, 1)
+    assert document.render_calls.count((1, fullscreen_zoom)) == 1
+    window._exit_fullscreen()
+    window.close()
+    window._render_pool.waitForDone(5000)
+
+
+def test_page_navigation_during_pinch_keeps_latest_zoom_without_intermediate_renders(
+    tmp_path, monkeypatch, qapp
+):
+    document = CountingFakeDocument()
+    window, _, _, _, _ = make_reader(tmp_path, monkeypatch, qapp, document)
+    viewport = window._reader_area.viewport()
+    local = QPointF(90, 110)
+    global_position = QPointF(viewport.mapToGlobal(local.toPoint()))
+    event = QNativeGestureEvent(
+        Qt.NativeGestureType.ZoomNativeGesture,
+        QPointingDevice.primaryPointingDevice(), 2, local, local, global_position,
+        0.10, QPointF(),
+    )
+    QApplication.sendEvent(viewport, event)
+
+    loop = QEventLoop()
+    poll = QTimer()
+    timeout = QTimer()
+    timeout.setSingleShot(True)
+    poll.timeout.connect(lambda: loop.quit() if window._pinch_previewed else None)
+    timeout.timeout.connect(loop.quit)
+    poll.start(2)
+    timeout.start(300)
+    loop.exec()
+    poll.stop()
+    timeout.stop()
+    target_zoom = window.zoom_percent
+    assert target_zoom > 100
+    assert len(document.render_calls) == 1
+
+    window._set_page(2)
+    wait_for_render(window, qapp, 2)
+    assert window.active_page == window._displayed_page == 2
+    assert window.zoom_percent == target_zoom
+    assert document.render_calls.count((2, target_zoom)) == 1
+    window.close()
+    window._render_pool.waitForDone(5000)
+
+
 def send_mouse(widget, event_type, position: QPointF, button, buttons) -> None:
     global_pos = QPointF(widget.mapToGlobal(position.toPoint()))
     event = QMouseEvent(
@@ -532,11 +659,17 @@ def test_real_pdf_zoom_controls_and_highlight_alignment(tmp_path, monkeypatch, q
     loop = QEventLoop()
     QTimer.singleShot(100, loop.quit)
     loop.exec()
-    wait_for_render(window, qapp, 1)
-    assert window.zoom_percent == 131 and window._reader_image.pixmap().width() == 393
+    assert window.zoom_percent == 131
+    assert window._reader_image.page_display_size().width() == 393
+    assert window._reader_image.pixmap().width() == 300  # scaled preview uses the existing raster
     assert window._reader_image._page_rect_to_widget(rect).width() == pytest.approx(
         (rect[2] - rect[0]) * 1.31, abs=1
     )
+    loop = QEventLoop()
+    QTimer.singleShot(180, loop.quit)
+    loop.exec()
+    wait_for_render(window, qapp, 1)
+    assert window._reader_image.pixmap().width() == 393
     reset.click()
     wait_for_render(window, qapp, 1)
     window._set_zoom(120)
