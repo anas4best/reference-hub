@@ -12,6 +12,10 @@ from reference_hub.ui.main_window import MainWindow
 
 
 def main() -> int:
+    if "--pdf-sync-worker" in sys.argv:
+        from reference_hub.services.native_pdf_worker import main as sync_main
+
+        return sync_main()
     if "--pdf-study-worker" in sys.argv:
         from reference_hub.services.pdf_study_worker import main as worker_main
 

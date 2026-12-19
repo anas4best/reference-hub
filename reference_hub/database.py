@@ -24,7 +24,7 @@ DEFAULT_CATEGORIES = (
 )
 
 ANNOTATION_KINDS = frozenset(
-    {"highlight", "text_note", "page_note", "area_note", "underline", "pen", "pin_note"}
+    {"highlight", "text_note", "page_note", "area_note", "underline", "strikeout", "pen", "pin_note"}
 )
 ANNOTATION_COLORS = frozenset({"yellow", "green", "blue"})
 
@@ -94,9 +94,12 @@ class LibraryDatabase:
                 )}
             required = {"categories", "library_references", "reading_progress", "bookmarks", "annotations",
                         "reading_sessions", "session_pages", "reading_activity", "reading_goals",
-                        "reading_completions", "reference_page_counts", "personal_notes", "workspace_settings"}
+                        "reading_completions", "reference_page_counts", "personal_notes", "workspace_settings",
+                        "pdf_annotation_links", "pdf_sync_documents"}
             annotations = tables.get("annotations", "")
-            if tables and (not required.issubset(tables) or "'pen'" not in annotations or "stroke_json" not in annotations):
+            links = tables.get("pdf_annotation_links", "")
+            if tables and (not required.issubset(tables) or "'strikeout'" not in annotations or "stroke_json" not in annotations
+                           or "PRIMARY KEY(reference_id, native_id)" not in links):
                 backup_database_file(self.path)
         with self._connect() as connection:
             connection.executescript(
@@ -183,7 +186,7 @@ class LibraryDatabase:
                     id INTEGER PRIMARY KEY,
                     reference_id INTEGER NOT NULL REFERENCES library_references(id) ON DELETE CASCADE,
                     page_number INTEGER NOT NULL CHECK(page_number >= 1),
-                    kind TEXT NOT NULL CHECK(kind IN ('highlight', 'text_note', 'page_note', 'area_note', 'underline', 'pen', 'pin_note')),
+                    kind TEXT NOT NULL CHECK(kind IN ('highlight', 'text_note', 'page_note', 'area_note', 'underline', 'strikeout', 'pen', 'pin_note')),
                     content TEXT NOT NULL DEFAULT '',
                     selected_text TEXT,
                     color TEXT,
@@ -205,7 +208,7 @@ class LibraryDatabase:
                         id INTEGER PRIMARY KEY,
                         reference_id INTEGER NOT NULL REFERENCES library_references(id) ON DELETE CASCADE,
                         page_number INTEGER NOT NULL CHECK(page_number >= 1),
-                        kind TEXT NOT NULL CHECK(kind IN ('highlight', 'text_note', 'page_note', 'area_note', 'underline', 'pen', 'pin_note')),
+                        kind TEXT NOT NULL CHECK(kind IN ('highlight', 'text_note', 'page_note', 'area_note', 'underline', 'strikeout', 'pen', 'pin_note')),
                         content TEXT NOT NULL DEFAULT '',
                         selected_text TEXT,
                         color TEXT,
@@ -228,6 +231,74 @@ class LibraryDatabase:
                 connection.execute(
                     "CREATE INDEX idx_annotations_reference_page ON annotations(reference_id, page_number, id)"
                 )
+            elif "'strikeout'" not in schema:
+                connection.execute(
+                    """CREATE TABLE annotations_v3 (
+                        id INTEGER PRIMARY KEY,
+                        reference_id INTEGER NOT NULL REFERENCES library_references(id) ON DELETE CASCADE,
+                        page_number INTEGER NOT NULL CHECK(page_number >= 1),
+                        kind TEXT NOT NULL CHECK(kind IN ('highlight', 'text_note', 'page_note', 'area_note', 'underline', 'strikeout', 'pen', 'pin_note')),
+                        content TEXT NOT NULL DEFAULT '', selected_text TEXT, color TEXT,
+                        positions_json TEXT NOT NULL DEFAULT '[]', stroke_json TEXT NOT NULL DEFAULT '[]',
+                        created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+                    )"""
+                )
+                connection.execute("INSERT INTO annotations_v3 SELECT * FROM annotations")
+                connection.execute("DROP TABLE annotations")
+                connection.execute("ALTER TABLE annotations_v3 RENAME TO annotations")
+                connection.execute("CREATE INDEX idx_annotations_reference_page ON annotations(reference_id, page_number, id)")
+            links_schema = connection.execute(
+                "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'pdf_annotation_links'"
+            ).fetchone()
+            if links_schema and "PRIMARY KEY(reference_id, native_id)" not in links_schema["sql"]:
+                connection.executescript("""
+                    DROP TRIGGER IF EXISTS pdf_annotation_insert;
+                    DROP TRIGGER IF EXISTS pdf_annotation_update;
+                    DROP TRIGGER IF EXISTS pdf_annotation_delete;
+                    ALTER TABLE pdf_annotation_links RENAME TO pdf_annotation_links_old;
+                    CREATE TABLE pdf_annotation_links (
+                        native_id TEXT NOT NULL,
+                        reference_id INTEGER NOT NULL REFERENCES library_references(id) ON DELETE CASCADE,
+                        annotation_id INTEGER, page_number INTEGER NOT NULL,
+                        revision INTEGER NOT NULL DEFAULT 1, pending INTEGER NOT NULL DEFAULT 1,
+                        applied_signature TEXT, PRIMARY KEY(reference_id, native_id),
+                        UNIQUE(reference_id, annotation_id)
+                    );
+                    INSERT INTO pdf_annotation_links SELECT * FROM pdf_annotation_links_old;
+                    DROP TABLE pdf_annotation_links_old;
+                """)
+            connection.executescript("""
+                CREATE TABLE IF NOT EXISTS pdf_annotation_links (
+                    native_id TEXT NOT NULL,
+                    reference_id INTEGER NOT NULL REFERENCES library_references(id) ON DELETE CASCADE,
+                    annotation_id INTEGER,
+                    page_number INTEGER NOT NULL,
+                    revision INTEGER NOT NULL DEFAULT 1,
+                    pending INTEGER NOT NULL DEFAULT 1,
+                    applied_signature TEXT,
+                    PRIMARY KEY(reference_id, native_id), UNIQUE(reference_id, annotation_id)
+                );
+                CREATE TABLE IF NOT EXISTS pdf_sync_documents (
+                    reference_id INTEGER PRIMARY KEY REFERENCES library_references(id) ON DELETE CASCADE,
+                    file_hash TEXT, backup_path TEXT, staged_json TEXT
+                );
+                CREATE TRIGGER IF NOT EXISTS pdf_annotation_insert AFTER INSERT ON annotations BEGIN
+                    INSERT INTO pdf_annotation_links(native_id, reference_id, annotation_id, page_number)
+                    VALUES (lower(hex(randomblob(16))), NEW.reference_id, NEW.id, NEW.page_number);
+                END;
+                CREATE TRIGGER IF NOT EXISTS pdf_annotation_update AFTER UPDATE ON annotations BEGIN
+                    UPDATE pdf_annotation_links SET revision = revision + 1, pending = 1
+                    WHERE reference_id = NEW.reference_id AND annotation_id = NEW.id;
+                END;
+                CREATE TRIGGER IF NOT EXISTS pdf_annotation_delete AFTER DELETE ON annotations BEGIN
+                    UPDATE pdf_annotation_links SET annotation_id = NULL, revision = revision + 1, pending = 1
+                    WHERE reference_id = OLD.reference_id AND annotation_id = OLD.id;
+                END;
+                INSERT OR IGNORE INTO pdf_annotation_links(native_id, reference_id, annotation_id, page_number)
+                    SELECT lower(hex(randomblob(16))), reference_id, id, page_number FROM annotations
+                    WHERE NOT EXISTS (SELECT 1 FROM pdf_annotation_links l
+                        WHERE l.reference_id = annotations.reference_id AND l.annotation_id = annotations.id);
+            """)
             rows = connection.execute("SELECT COUNT(*) AS total FROM categories").fetchone()
             if rows["total"] == 0:
                 connection.executemany(
@@ -500,10 +571,10 @@ class LibraryDatabase:
         clean_selected = selected_text.strip() if selected_text else None
         if kind in {"text_note", "page_note", "area_note", "pin_note"} and not clean_content:
             raise ValueError("Write a note before saving it.")
-        if kind in {"highlight", "underline", "text_note"} and not clean_selected:
+        if kind in {"highlight", "underline", "strikeout", "text_note"} and not clean_selected:
             raise ValueError("Select text before creating this annotation.")
         clean_positions = self._positions_json(positions)
-        if kind in {"highlight", "underline", "text_note", "area_note", "pin_note"} and clean_positions == "[]":
+        if kind in {"highlight", "underline", "strikeout", "text_note", "area_note", "pin_note"} and clean_positions == "[]":
             raise ValueError("Select a page area before creating this annotation.")
         clean_stroke = self._stroke_json(stroke_points)
         if kind == "pen" and clean_stroke == "[]":

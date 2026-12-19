@@ -87,6 +87,7 @@ class PdfDocument:
         self._password = password
         self._uses_fitz = fitz is not None
         self._closed = False
+        self._managed_ids: frozenset[str] = frozenset()
         self._pdfinfo = shutil.which("pdfinfo")
         self._pdftoppm = shutil.which("pdftoppm")
         self._pdftotext = shutil.which("pdftotext")
@@ -147,6 +148,19 @@ class PdfDocument:
             raise PdfError("This PDF is no longer open. Reopen the reference and try again.")
         return {"path": str(self._path), "password": self._password}
 
+    def set_managed_annotations(self, ids: frozenset[str]) -> None:
+        self._managed_ids = ids
+
+    def _hide_managed(self, page) -> None:
+        # Remove only the in-memory copies. Some MuPDF versions render hidden
+        # annotation appearances in pixmaps, so flags alone are insufficient.
+        if not self._managed_ids:
+            return
+        for annotation in list(page.annots() or ()):
+            name = annotation.info.get("id", "")
+            if name.startswith("ReferenceHub:") and name[13:] in self._managed_ids:
+                page.delete_annot(annotation)
+
     def render(self, page_number: int, zoom_percent: int) -> QImage:
         if self._closed:
             raise PdfError("This PDF is no longer open. Reopen the reference and try again.")
@@ -192,6 +206,7 @@ class PdfDocument:
             ):
                 raise PdfError("This PDF is password-protected. The password was not accepted.")
             page = document.load_page(page_index)
+            self._hide_managed(page)
             if zoom_percent > 200 and page.rect.width * page.rect.height * zoom * zoom > 16_000_000:
                 raise PdfError("This page needs tiled rendering at the requested zoom.")
             pixmap = page.get_pixmap(
@@ -221,6 +236,7 @@ class PdfDocument:
             ):
                 raise PdfError("This PDF is password-protected.")
             page = document.load_page(max(0, min(self.page_count - 1, page_number - 1)))
+            self._hide_managed(page)
             area = page.rect.width * page.rect.height
             scale = min(1.0, (4_000_000 / max(1, area)) ** 0.5)
             return _pixmap_image(page.get_pixmap(matrix=fitz.Matrix(scale, scale),
@@ -239,6 +255,7 @@ class PdfDocument:
                 ):
                     raise PdfError("This PDF is password-protected.")
                 page = document.load_page(max(0, min(self.page_count - 1, page_number - 1)))
+                self._hide_managed(page)
                 for x, y, width, height in rectangles:
                     if cancelled.is_set():
                         return

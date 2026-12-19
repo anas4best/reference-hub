@@ -44,12 +44,14 @@ from reference_hub.app_icon import application_icon
 from reference_hub.database import Annotation, LibraryDatabase, Reference
 from reference_hub.services.pdf_service import PageTextGeometry, PdfDocument, PdfError
 from reference_hub.services.highlight_geometry import uncovered_parts
+from reference_hub.services.native_pdf_sync import has_pending, managed_ids
 from reference_hub.services.personal_notes import NoteStore
 from reference_hub.services.reading_analytics import AnalyticsStore, ReadingTracker
 from reference_hub.ui.analytics_page import AnalyticsPage
 from reference_hub.ui.annotation_view import AnnotationPageLabel
 from reference_hub.ui.notes_workspace import NotesWorkspace
 from reference_hub.ui.reader_study_panel import ReaderStudyPanel
+from reference_hub.ui.pdf_sync_controller import PdfSyncController
 
 
 COLORS = {
@@ -522,6 +524,9 @@ class MainWindow(QMainWindow):
         super().__init__()
         self.setWindowIcon(application_icon())
         self.database = LibraryDatabase()
+        self._pdf_sync = PdfSyncController(self.database, self)
+        self._pdf_sync.completed.connect(self._pdf_sync_completed)
+        self._pdf_save_warnings = {}
         self.analytics = AnalyticsStore(self.database)
         self.note_store = NoteStore(self.database)
         try:
@@ -873,6 +878,8 @@ class MainWindow(QMainWindow):
         if page != "reader" and self._fullscreen_active:
             self._exit_fullscreen()
         if self.current_page == "reader" and page != "reader":
+            if not self._flush_pdf_annotations():
+                return
             self._release_document()
             self.active_reference = None
         self._notes_workspace = None
@@ -1732,7 +1739,7 @@ class MainWindow(QMainWindow):
         self._redo_stack.append(action)
         self._refresh_current_page_annotations()
         self._update_history_buttons()
-        self.statusBar().showMessage("Annotation action undone", 3000)
+        self.statusBar().showMessage("Saving undone annotation action to PDF…")
 
     def _redo_annotation(self) -> None:
         if not self._redo_stack or not self.active_reference:
@@ -1760,7 +1767,7 @@ class MainWindow(QMainWindow):
         self._undo_stack.append(action)
         self._refresh_current_page_annotations()
         self._update_history_buttons()
-        self.statusBar().showMessage("Annotation action redone", 3000)
+        self.statusBar().showMessage("Saving redone annotation action to PDF…")
 
     def _build_annotation_menu(self, parent: QWidget) -> QMenu:
         menu = QMenu(parent)
@@ -1770,6 +1777,8 @@ class MainWindow(QMainWindow):
             action.triggered.connect(lambda checked=False, selected=color: self._save_highlight(selected))
         underline = menu.addAction("Underline selected text")
         underline.triggered.connect(self._save_underline)
+        strikeout = menu.addAction("Strike out selected text")
+        strikeout.triggered.connect(self._save_strikeout)
         text_note = menu.addAction("Add note to selected text…")
         text_note.triggered.connect(self._add_text_note)
         menu.addSeparator()
@@ -1777,6 +1786,9 @@ class MainWindow(QMainWindow):
         page_note.triggered.connect(self._add_page_note)
         area_note = menu.addAction("Add note to a page area…")
         area_note.triggered.connect(self._begin_area_note)
+        menu.addSeparator()
+        menu.addAction("Retry PDF saving", lambda: self._retry_pdf_sync())
+        menu.addAction("Resolve PDF save conflict…", self._resolve_pdf_conflict)
         return menu
 
     def _build_annotations_panel(self) -> QFrame:
@@ -1939,6 +1951,7 @@ class MainWindow(QMainWindow):
                     "page_note": "Page note",
                     "area_note": "Area note",
                     "underline": "Underline",
+                    "strikeout": "Strikeout",
                     "pen": "Pen stroke",
                     "pin_note": "Pin note",
                 }.get(annotation.kind, "Annotation")
@@ -1996,6 +2009,108 @@ class MainWindow(QMainWindow):
         except Exception as error:
             self.statusBar().showMessage(f"Annotations couldn't be loaded: {error}", 6000)
         self._refresh_annotations_panel()
+        self._queue_pdf_sync()
+
+    def _queue_pdf_sync(self, *, immediate: bool = False) -> None:
+        if not self.active_reference or not isinstance(self.active_document, PdfDocument):
+            return
+        password = self.active_document.study_request().get("password")
+        self._pdf_sync.schedule(self.active_reference.id, password, immediate=immediate)
+        self.statusBar().showMessage("Saving PDF annotations…")
+
+    def _pdf_sync_completed(self, reference_id: int, ok: bool, message: str, conflict: bool) -> None:
+        if not ok:
+            self.statusBar().showMessage(
+                f"PDF not saved. Changes remain in the library. {message} "
+                "Use Annotate → Retry PDF saving or Resolve PDF save conflict.", 0
+            )
+            if self.active_reference and self.active_reference.id == reference_id and reference_id not in self._pdf_save_warnings:
+                warning = QMessageBox(self)
+                warning.setIcon(QMessageBox.Icon.Warning)
+                warning.setWindowTitle("PDF annotations could not be saved")
+                warning.setText("Your changes are still in the library.")
+                warning.setInformativeText(
+                    f"{message}\n\nUse Annotate → "
+                    + ("Resolve PDF save conflict." if conflict else "Retry PDF saving.")
+                )
+                warning.setStandardButtons(QMessageBox.StandardButton.Ok)
+                warning.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
+                self._pdf_save_warnings[reference_id] = warning
+                warning.finished.connect(lambda _result, key=reference_id: self._pdf_save_warnings.pop(key, None))
+                warning.show()
+            return
+        warning = self._pdf_save_warnings.get(reference_id)
+        if warning:
+            warning.close()
+        if self.active_reference and self.active_reference.id == reference_id and isinstance(self.active_document, PdfDocument):
+            ids = managed_ids(self.database, reference_id)
+            previous = self.active_document._managed_ids
+            self.active_document.set_managed_annotations(ids)
+            if self._reader_image:
+                self._reader_image.set_annotations(self.database.list_annotations(reference_id, self.active_page))
+                self._refresh_annotations_panel()
+                if ids != previous:
+                    self._capture_zoom_anchor()
+                    self._render_current_page(keep_current=True)
+        self.statusBar().showMessage(message, 3500)
+
+    def _flush_pdf_annotations(self) -> bool:
+        if not self.active_reference or not isinstance(self.active_document, PdfDocument):
+            return True
+        reference_id = self.active_reference.id
+        password = self.active_document.study_request().get("password")
+        while True:
+            self.setEnabled(False)
+            try:
+                success = self._pdf_sync.flush(reference_id, password)
+            finally:
+                self.setEnabled(True)
+            if success:
+                return True
+            message = self._pdf_sync.errors.get(reference_id, ("The save did not finish.", False))[0]
+            dialog = QMessageBox(self)
+            dialog.setIcon(QMessageBox.Icon.Warning)
+            dialog.setWindowTitle("PDF changes are still pending")
+            dialog.setText("The original PDF could not be saved.")
+            dialog.setInformativeText(f"{message}\n\nPending changes remain in the library for retry.")
+            retry = dialog.addButton("Retry", QMessageBox.ButtonRole.AcceptRole)
+            leave = dialog.addButton("Keep pending and close", QMessageBox.ButtonRole.DestructiveRole)
+            dialog.addButton(QMessageBox.StandardButton.Cancel)
+            dialog.exec()
+            if dialog.clickedButton() == retry:
+                self._pdf_sync.errors.pop(reference_id, None)
+                self._pdf_sync.schedule(reference_id, password, immediate=True)
+                continue
+            return dialog.clickedButton() == leave
+
+    def _retry_pdf_sync(self) -> None:
+        self._queue_pdf_sync(immediate=True)
+
+    def _resolve_pdf_conflict(self) -> None:
+        if not self.active_reference or not isinstance(self.active_document, PdfDocument):
+            return
+        error = self._pdf_sync.errors.get(self.active_reference.id)
+        if not error or not error[1]:
+            self.statusBar().showMessage("There is no reported PDF conflict to resolve.", 5000)
+            return
+        dialog = QMessageBox(self)
+        dialog.setIcon(QMessageBox.Icon.Warning)
+        dialog.setWindowTitle("Resolve PDF save conflict")
+        dialog.setText(error[0])
+        dialog.setInformativeText(
+            "Choose the version to keep. Keeping the library version backs up the current PDF first. "
+            "Keeping the PDF version backs up the library before discarding pending edits."
+        )
+        hub = dialog.addButton("Keep library changes", QMessageBox.ButtonRole.AcceptRole)
+        pdf = dialog.addButton("Keep PDF changes", QMessageBox.ButtonRole.DestructiveRole)
+        dialog.addButton(QMessageBox.StandardButton.Cancel)
+        dialog.exec()
+        if dialog.clickedButton() not in (hub, pdf):
+            return
+        password = self.active_document.study_request().get("password")
+        self._pdf_sync.schedule(self.active_reference.id, password, "hub" if dialog.clickedButton() == hub else "pdf",
+                                immediate=True)
+        self.statusBar().showMessage("Resolving PDF conflict…")
 
     def _annotation_saved(self, kind: str, content: str, selected_text: str | None = None,
                           color: str | None = None,
@@ -2029,7 +2144,7 @@ class MainWindow(QMainWindow):
         self._selected_rects = []
         self._pending_area_note = ""
         self._refresh_current_page_annotations()
-        self.statusBar().showMessage(f"{kind.replace('_', ' ').capitalize()} saved", 3500)
+        self.statusBar().showMessage("Saving annotation to PDF…")
         return True
 
     def _on_text_selection_cleared(self) -> None:
@@ -2087,6 +2202,12 @@ class MainWindow(QMainWindow):
         self._annotation_saved(
             "underline", self._selected_text, self._selected_text, "blue", self._selected_rects
         )
+
+    def _save_strikeout(self) -> None:
+        if not self._selected_text or not self._selected_rects:
+            self.statusBar().showMessage("Select PDF text before striking it out.", 5000)
+            return
+        self._annotation_saved("strikeout", self._selected_text, self._selected_text, "blue", self._selected_rects)
 
     def _add_text_note(self) -> None:
         if not self._selected_text or not self._selected_rects:
@@ -2161,7 +2282,7 @@ class MainWindow(QMainWindow):
             self.database.delete_annotation(self.active_reference.id, annotation.id)
         self._record_annotation_history("delete", deleted)
         self._refresh_current_page_annotations()
-        self.statusBar().showMessage(f"Erased {len(deleted)} annotation(s). Ctrl+Z restores them.", 5000)
+        self.statusBar().showMessage(f"Saving erased annotations to PDF… Ctrl+Z restores them.")
 
     def _eraser_hits(self, annotation: Annotation, path: list[tuple[float, float]], radius: float) -> bool:
         if annotation.kind == "page_note" and self._reader_image:
@@ -2295,7 +2416,7 @@ class MainWindow(QMainWindow):
             return
         self._sync_annotation_history_snapshot(annotation, updated)
         self._refresh_current_page_annotations()
-        self.statusBar().showMessage("Note updated", 3000)
+        self.statusBar().showMessage("Saving note changes to PDF…")
 
     def _change_annotation_color(self, annotation: Annotation, color: str) -> None:
         if not self.active_reference:
@@ -2312,7 +2433,7 @@ class MainWindow(QMainWindow):
             return
         self._sync_annotation_history_snapshot(annotation, updated)
         self._refresh_current_page_annotations()
-        self.statusBar().showMessage(f"Highlight changed to {color}", 3000)
+        self.statusBar().showMessage("Saving highlight color to PDF…")
 
     def _delete_annotation(self, annotation: Annotation) -> None:
         if not self.active_reference:
@@ -2320,7 +2441,7 @@ class MainWindow(QMainWindow):
         self.database.delete_annotation(self.active_reference.id, annotation.id)
         self._record_annotation_history("delete", [annotation])
         self._refresh_current_page_annotations()
-        self.statusBar().showMessage("Annotation deleted", 3000)
+        self.statusBar().showMessage("Saving annotation deletion to PDF…")
 
     def _render_current_page(self, *, keep_current: bool = False) -> None:
         if not self.active_document or not self._reader_image:
@@ -2697,10 +2818,14 @@ class MainWindow(QMainWindow):
                 QMessageBox.warning(self, "Couldn't open PDF", str(error))
                 return
 
+        if not self._flush_pdf_annotations():
+            document.close()
+            return
         self._release_document()
         self._notes_workspace = None
         self.active_reference = reference
         self.active_document = document
+        document.set_managed_annotations(managed_ids(self.database, reference_id))
         self.page_total = document.page_count
         self.active_page = max(1, min(reference.last_page, self.page_total))
         self.database.mark_opened(reference_id)
@@ -2709,9 +2834,12 @@ class MainWindow(QMainWindow):
         self._show_page()
         self._tracking_interact()
         self.statusBar().showMessage(f"Opened {reference.title}", 3500)
+        self._queue_pdf_sync()
 
     def _close_reader(self) -> None:
         if not self._flush_notes():
+            return
+        if not self._flush_pdf_annotations():
             return
         self._exit_fullscreen()
         self._release_document()
@@ -2864,6 +2992,9 @@ class MainWindow(QMainWindow):
         if dialog.exec() != QDialog.DialogCode.Accepted:
             return
         path_changed = dialog.file_path.expanduser().resolve() != Path(reference.file_path)
+        if path_changed and self.active_reference and self.active_reference.id == reference_id:
+            if not self._flush_pdf_annotations():
+                return
         try:
             self.database.update_reference(
                 reference_id, dialog.title, dialog.category_id, dialog.file_path
@@ -2896,9 +3027,19 @@ class MainWindow(QMainWindow):
         if confirm.exec() != QMessageBox.StandardButton.Yes:
             return
         if self.active_reference and self.active_reference.id == reference_id:
+            if not self._flush_pdf_annotations():
+                return
+            if has_pending(self.database, reference_id):
+                QMessageBox.warning(self, "Reference still has pending changes",
+                                    "Save its PDF annotations before removing this reference.")
+                return
             self._release_document()
             self.active_reference = None
             self.current_page = "library"
+        if has_pending(self.database, reference_id):
+            QMessageBox.warning(self, "Reference still has pending changes",
+                                "Open this reference and save its PDF annotations before removing it.")
+            return
         self.database.remove_reference(reference_id)
         self._show_page()
         self.statusBar().showMessage("Reference removed from library", 3000)
@@ -2948,6 +3089,9 @@ class MainWindow(QMainWindow):
 
     def closeEvent(self, event) -> None:  # noqa: N802 - Qt override
         if not self._flush_notes():
+            event.ignore()
+            return
+        if not self._flush_pdf_annotations():
             event.ignore()
             return
         self._tracking_timer.stop()

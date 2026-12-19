@@ -93,7 +93,11 @@ The SQLite library is created under `$XDG_DATA_HOME/Reference Hub/` on Linux, or
 
 Older Windows installations using the previous Linux-style directory are copied to Local AppData after a validated backup is made. The original directory remains intact. An existing Local AppData library is never overwritten or merged automatically. Database schema and legacy note migrations also create SQLite backups before changing existing metadata. If migration cannot be completed safely, the app leaves the original data in place.
 
-The library stores PDF paths and metadata. Removing a reference leaves the original PDF unchanged. Annotations and reading progress are stored per reference in SQLite. Reading analytics starts with recorded activity and does not infer historical sessions from saved page positions.
+The library stores PDF paths and metadata. Removing a reference leaves the PDF in place. Reading progress and annotations are stored per reference in SQLite. Reader annotations are also saved automatically as editable native PDF annotations in the original file. Existing reader annotations are synchronized when the reference is opened.
+
+Before the first write, Reference Hub creates a byte-for-byte backup beside the PDF with a `.reference-hub-<hash>.bak` suffix. Keep this backup if you need the original unannotated file. Saving requires write access and free space in the PDF's folder. Signed PDFs are not modified. If saving fails, changes remain in the library; use **Annotate → Retry PDF saving**. If both copies changed, use **Annotate → Resolve PDF save conflict** to choose which to keep. Choosing the library version backs up the current PDF first, and choosing the PDF version backs up the SQLite library first.
+
+Reading analytics starts with recorded activity and does not infer historical sessions from saved page positions.
 
 ## Building distributions
 

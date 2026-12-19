@@ -304,13 +304,14 @@ class AnnotationPageLabel(QLabel):
         for annotation in self._annotations:
             kind = getattr(annotation, "kind", "")
             positions = getattr(annotation, "positions", []) or []
-            if kind == "underline":
+            if kind in {"underline", "strikeout"}:
                 color = QColor(ANNOTATION_TINTS.get(getattr(annotation, "color", None), "#f18ea5"))
                 color.setAlpha(235)
                 painter.setPen(QPen(color, 2.0))
                 for rect in positions:
                     mapped = self._page_rect_to_widget(rect)
-                    painter.drawLine(QPointF(mapped.left(), mapped.bottom() - 1), QPointF(mapped.right(), mapped.bottom() - 1))
+                    y = mapped.center().y() if kind == "strikeout" else mapped.bottom() - 1
+                    painter.drawLine(QPointF(mapped.left(), y), QPointF(mapped.right(), y))
             elif kind == "pen":
                 points = getattr(annotation, "stroke_points", []) or []
                 if len(points) >= 2:

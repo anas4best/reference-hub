@@ -220,7 +220,9 @@ def test_repeated_highlights_do_not_darken_real_pdf(tmp_path: Path, monkeypatch,
         wait_for_render(reopened, annotation_qapp, 1)
         assert len(reopened._reader_image._visible_highlights) > 0
         assert len(reopened.database.list_annotations(reference_id, 1)) == 3
-        assert hashlib.sha256(source.read_bytes()).hexdigest() == digest
+        assert hashlib.sha256(source.read_bytes()).hexdigest() != digest
+        backups = list(source.parent.glob(source.name + ".reference-hub-*.bak"))
+        assert any(hashlib.sha256(path.read_bytes()).hexdigest() == digest for path in backups)
     finally:
         reopened.close()
         reopened._render_pool.waitForDone(8_000)
@@ -600,7 +602,9 @@ def test_reader_annotation_workflow_persists_and_keeps_progress(tmp_path: Path, 
     assert LibraryDatabase(database_path).get_reference(reference_id).last_page == 2
     reopened = LibraryDatabase(database_path)
     assert len(reopened.list_annotations(reference_id)) == 5
-    assert hashlib.sha256(source.read_bytes()).hexdigest() == source_digest
+    assert hashlib.sha256(source.read_bytes()).hexdigest() != source_digest
+    backups = list(source.parent.glob(source.name + ".reference-hub-*.bak"))
+    assert any(hashlib.sha256(path.read_bytes()).hexdigest() == source_digest for path in backups)
 
     # Reopening the application restores saved notes and isolates another reference.
     second_source = make_pdf(tmp_path / "other.pdf")
