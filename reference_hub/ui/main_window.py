@@ -2013,6 +2013,11 @@ class MainWindow(QMainWindow):
     def _queue_pdf_sync(self, *, immediate: bool = False) -> None:
         if not self.active_reference or not isinstance(self.active_document, PdfDocument):
             return
+        # Local annotations are painted by the widget. Hide their native copies
+        # in any subsequent raster render before the worker can save them.
+        self.active_document.set_managed_annotations(
+            self.active_document._managed_ids | managed_ids(self.database, self.active_reference.id)
+        )
         password = self.active_document.study_request().get("password")
         scheduled = self._pdf_sync.schedule(self.active_reference.id, password, immediate=immediate)
         self.statusBar().showMessage("Saving PDF annotations…" if scheduled else
@@ -2062,11 +2067,13 @@ class MainWindow(QMainWindow):
         if self.active_reference and self.active_reference.id == reference_id and isinstance(self.active_document, PdfDocument):
             ids = managed_ids(self.database, reference_id)
             previous = self.active_document._managed_ids
-            self.active_document.set_managed_annotations(ids)
+            self.active_document.set_managed_annotations(previous | ids)
             if self._reader_image:
                 self._reader_image.set_annotations(self.database.list_annotations(reference_id, self.active_page))
                 self._refresh_annotations_panel()
-                if ids != previous:
+                # Only imported annotations may already be baked into the
+                # displayed raster. Local edits need an overlay repaint only.
+                if ids - previous:
                     self._capture_zoom_anchor()
                     self._render_current_page(keep_current=True)
         self.statusBar().showMessage(message, 3500)
@@ -2546,7 +2553,6 @@ class MainWindow(QMainWindow):
             )
             return
         self._reader_image.setStyleSheet("background:#ffffff;border:0;")
-        self._reader_image.setText("")
         self._reader_image.setPixmap(pixmap)
         display_size = None
         if zoom > DETAIL_ZOOM_THRESHOLD:

@@ -130,6 +130,62 @@ def render_label(label: AnnotationPageLabel) -> QImage:
     return image
 
 
+@pytest.mark.skipif(not engine_available() or pdf_service.fitz is None, reason="PyMuPDF required")
+def test_highlight_autosave_keeps_displayed_page(tmp_path, monkeypatch, annotation_qapp):
+    source = make_pdf(tmp_path / "Flicker.pdf", [
+        (600, 850, b"BT /F1 18 Tf 40 780 Td (State space representation) Tj "
+         b"0 -28 Td (Control system model) Tj ET")
+    ])
+    db = LibraryDatabase(tmp_path / "library.sqlite3")
+    ref = db.add_reference("Study", source, db.categories()[0]["id"])
+    monkeypatch.setattr(main_window, "LibraryDatabase", lambda: LibraryDatabase(db.path))
+    window = main_window.MainWindow()
+    window.show()
+    window._open_reference(ref)
+    try:
+        wait_for_render(window, annotation_qapp, 1)
+        assert window._pdf_sync.flush(ref)
+        for zoom in (100, 150, 300):
+            window._set_zoom(zoom)
+            wait_for_render(window, annotation_qapp, 1)
+            label = window._reader_image
+            words = window.active_document.text_geometry(1).words
+            assert len(words) == 6
+            render_calls = []
+            original_render = window._render_current_page
+            monkeypatch.setattr(window, "_render_current_page", lambda **kw: render_calls.append(kw))
+            key = label.pixmap().cacheKey()
+            bar = window._reader_area.verticalScrollBar()
+            bar.setValue(bar.maximum() // 2)
+            scroll = bar.value()
+            window._set_annotation_tool("highlight")
+            def center(index):
+                word = words[index]
+                return label._page_point_to_widget(((word.x0 + word.x1) / 2, (word.y0 + word.y1) / 2))
+            for first, last in ((0, 0), (0, 2), (2, 5), (0, 0)):
+                send_drag(label, center(first), center(last), annotation_qapp)
+                assert window._pdf_sync.flush(ref)
+                annotation_qapp.processEvents()
+                assert not render_calls
+                assert label.pixmap().cacheKey() == key and label.has_page_geometry
+                assert window.active_page == 1 and window.zoom_percent == zoom
+                assert bar.value() == scroll
+                assert label._visible_highlights
+            window._set_annotation_tool("select")
+            send_drag(label, center(3), center(5), annotation_qapp)
+            selection = label.selected_text
+            assert selection
+            window._retry_pdf_sync()
+            assert window._pdf_sync.flush(ref)
+            annotation_qapp.processEvents()
+            assert label.selected_text == selection
+            assert label.pixmap().cacheKey() == key and not render_calls
+            monkeypatch.setattr(window, "_render_current_page", original_render)
+    finally:
+        window.close()
+        window._render_pool.waitForDone(8000)
+
+
 def test_highlight_geometry_never_paints_an_overlap_twice() -> None:
     assert subtract_rect((0, 0, 10, 10), (2, 2, 8, 8)) == [
         (0, 0, 10, 2), (0, 8, 10, 10), (0, 2, 2, 8), (8, 2, 10, 8)
