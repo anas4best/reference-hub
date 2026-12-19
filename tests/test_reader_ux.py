@@ -244,6 +244,17 @@ def test_pinch_scales_immediately_and_renders_only_the_final_zoom(tmp_path, monk
         20 * window.zoom_percent / 100, abs=1
     )
 
+    pinch(0.02)
+    loop = QEventLoop()
+    QTimer.singleShot(80, loop.quit)
+    loop.exec()
+    assert len(document.render_calls) == original_render_count
+    pinch(0.02)
+    loop = QEventLoop()
+    QTimer.singleShot(80, loop.quit)
+    loop.exec()
+    assert len(document.render_calls) == original_render_count
+
     pinch(0.05)
     pinch(0.05)
     pinch(0.05)
