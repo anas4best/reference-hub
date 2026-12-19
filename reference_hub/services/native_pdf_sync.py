@@ -29,6 +29,63 @@ class SyncConflict(SyncError):
     """The PDF and the library have conflicting changes."""
 
 
+class SignedPdfError(SyncError):
+    """Saving requires explicit consent for this exact PDF revision."""
+
+    def __init__(self, source_hash: str):
+        super().__init__("This PDF contains a digital signature. Editing it may invalidate the signature.")
+        self.source_hash = source_hash
+
+
+def _references(value: str) -> list[int]:
+    return [int(number) for number in re.findall(r"(\d+)\s+\d+\s+R\b", value)]
+
+
+def _signature_value(document, owner: int, key: str) -> bool:
+    """Recognize a populated signature dictionary without validating its signer."""
+    kind, value = document.xref_get_key(owner, key)
+    if kind == "null":
+        return False
+    if kind == "xref":
+        target = int(value.split()[0])
+        read = lambda name: document.xref_get_key(target, name)
+    elif kind == "dict":
+        read = lambda name: document.xref_get_key(owner, key + "/" + name)
+    else:
+        # An unexpected nonempty value is treated conservatively.
+        return True
+    range_kind, byte_range = read("ByteRange")
+    content_kind, contents = read("Contents")
+    if range_kind == "array" and any(int(n) for n in re.findall(r"\d+", byte_range)):
+        return True
+    if content_kind == "string" and any(ord(character) != 0 for character in contents):
+        return True
+    # A signature dictionary with neither a byte range nor contents is ambiguous.
+    return range_kind == "null" and content_kind == "null"
+
+
+def has_populated_signature(document) -> bool:
+    """Inspect form values and certification references. SigFlags alone only indicates fields."""
+    catalog = document.pdf_catalog()
+    kind, fields = document.xref_get_key(catalog, "AcroForm/Fields")
+    stack = [(xref, None) for xref in _references(fields)] if kind == "array" else []
+    visited = set()
+    while stack:
+        xref, inherited_type = stack.pop()
+        if xref in visited:
+            continue
+        visited.add(xref)
+        field_kind, field_type = document.xref_get_key(xref, "FT")
+        field_type = field_type if field_kind == "name" else inherited_type
+        if field_type == "/Sig" and _signature_value(document, xref, "V"):
+            return True
+        kids_kind, kids = document.xref_get_key(xref, "Kids")
+        if kids_kind == "array":
+            stack.extend((child, field_type) for child in _references(kids))
+    permission_kind, _ = document.xref_get_key(catalog, "Perms/DocMDP")
+    return permission_kind != "null" and _signature_value(document, catalog, "Perms/DocMDP")
+
+
 def file_hash(path: Path) -> str:
     digest = hashlib.sha256()
     with path.open("rb") as stream:
@@ -391,17 +448,17 @@ def _state(database: LibraryDatabase, reference_id: int) -> dict:
 
 
 def sync_reference(database: LibraryDatabase, reference_id: int, password: str | None = None,
-                   resolution: str | None = None) -> dict:
+                   resolution: str | None = None, signed_approval: str | None = None) -> dict:
     """Reconcile and atomically save one original PDF. Pending revisions survive failures."""
     reference = database.get_reference(reference_id)
     if not reference or not reference.path.is_file():
         raise SyncError("The original PDF is missing or inaccessible. Relink it in the library.")
     with _document_lock(database, reference.path):
-        return _sync_reference(database, reference_id, reference.path, password, resolution)
+        return _sync_reference(database, reference_id, reference.path, password, resolution, signed_approval)
 
 
 def _sync_reference(database: LibraryDatabase, reference_id: int, path: Path,
-                    password: str | None, resolution: str | None) -> dict:
+                    password: str | None, resolution: str | None, signed_approval: str | None) -> dict:
     source_hash = file_hash(path)
     state = _state(database, reference_id)
     if state["staged_json"]:
@@ -473,6 +530,12 @@ def _sync_reference(database: LibraryDatabase, reference_id: int, path: Path,
     mode = path.stat().st_mode
     if not mode & 0o222 or not os.access(path, os.W_OK) or not os.access(path.parent, os.W_OK):
         raise SyncError("The original PDF or its folder is read-only. Check its permissions and retry.")
+    with _open(path, password) as document:
+        signed = has_populated_signature(document)
+        if signed and signed_approval != source_hash:
+            raise SignedPdfError(source_hash)
+        if signed and not document.can_save_incrementally():
+            raise SyncError("This signed PDF cannot be updated incrementally. Its original file was not changed.")
     # A backup is also made for an explicitly chosen overwrite of external edits.
     backup = _backup(path, source_hash) if not state["backup_path"] or resolution == "hub" else Path(state["backup_path"])
     if not backup.is_file():
@@ -496,8 +559,8 @@ def _sync_reference(database: LibraryDatabase, reference_id: int, path: Path,
                 if not authentication & 4 and not document.permissions & fitz.PDF_PERM_ANNOTATE:
                     raise SyncError("This PDF does not permit annotations with the supplied password. "
                                     "Open it with the owner password to save changes.")
-            if document.get_sigflags() > 0:
-                raise SyncError("This PDF contains digital signature fields. Saving would invalidate signatures.")
+            if signed and not document.can_save_incrementally():
+                raise SyncError("This signed PDF cannot be updated incrementally. Its original file was not changed.")
             for link in pending:
                 native_id = link["native_id"]
                 old_page = records.get(native_id, {}).get("page_number", link["page_number"])
@@ -545,7 +608,7 @@ def _sync_reference(database: LibraryDatabase, reference_id: int, path: Path,
             except OSError:
                 pass
         _finish(database, reference_id, stage)
-        return {"written": True, "backup": str(backup)}
+        return {"written": True, "backup": str(backup), "file_hash": stage["target_hash"]}
     finally:
         temporary.unlink(missing_ok=True)
         if rewrite is not None:

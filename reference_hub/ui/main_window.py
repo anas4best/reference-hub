@@ -526,6 +526,7 @@ class MainWindow(QMainWindow):
         self.database = LibraryDatabase()
         self._pdf_sync = PdfSyncController(self.database, self)
         self._pdf_sync.completed.connect(self._pdf_sync_completed)
+        self._pdf_sync.signatureRequired.connect(self._approve_pdf_signature_edit)
         self._pdf_save_warnings = {}
         self.analytics = AnalyticsStore(self.database)
         self.note_store = NoteStore(self.database)
@@ -1739,7 +1740,6 @@ class MainWindow(QMainWindow):
         self._redo_stack.append(action)
         self._refresh_current_page_annotations()
         self._update_history_buttons()
-        self.statusBar().showMessage("Saving undone annotation action to PDF…")
 
     def _redo_annotation(self) -> None:
         if not self._redo_stack or not self.active_reference:
@@ -1767,7 +1767,6 @@ class MainWindow(QMainWindow):
         self._undo_stack.append(action)
         self._refresh_current_page_annotations()
         self._update_history_buttons()
-        self.statusBar().showMessage("Saving redone annotation action to PDF…")
 
     def _build_annotation_menu(self, parent: QWidget) -> QMenu:
         menu = QMenu(parent)
@@ -2015,8 +2014,26 @@ class MainWindow(QMainWindow):
         if not self.active_reference or not isinstance(self.active_document, PdfDocument):
             return
         password = self.active_document.study_request().get("password")
-        self._pdf_sync.schedule(self.active_reference.id, password, immediate=immediate)
-        self.statusBar().showMessage("Saving PDF annotations…")
+        scheduled = self._pdf_sync.schedule(self.active_reference.id, password, immediate=immediate)
+        self.statusBar().showMessage("Saving PDF annotations…" if scheduled else
+                                     "Annotations are in the library only. Use Annotate → Retry PDF saving.")
+
+    def _approve_pdf_signature_edit(self, reference_id: int, source_hash: str) -> None:
+        self.statusBar().showMessage("Annotations are in the library only. The signed PDF was not changed.", 0)
+        if not self.active_reference or self.active_reference.id != reference_id:
+            return
+        answer = QMessageBox.question(
+            self, "Edit a signed PDF?",
+            "This PDF contains a digital signature. Adding or changing annotations may invalidate it "
+            "or cause the reader to report changes after signing.\n\n"
+            "Allow automatic annotation saving to this signed PDF? Choosing No keeps the annotations "
+            "in the library without embedding them.",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No, QMessageBox.StandardButton.No,
+        )
+        if answer == QMessageBox.StandardButton.Yes and isinstance(self.active_document, PdfDocument):
+            password = self.active_document.study_request().get("password")
+            self._pdf_sync.approve_signed(reference_id, source_hash, password)
+            self.statusBar().showMessage("Saving PDF annotations…")
 
     def _pdf_sync_completed(self, reference_id: int, ok: bool, message: str, conflict: bool) -> None:
         if not ok:
@@ -2078,12 +2095,14 @@ class MainWindow(QMainWindow):
             dialog.addButton(QMessageBox.StandardButton.Cancel)
             dialog.exec()
             if dialog.clickedButton() == retry:
-                self._pdf_sync.errors.pop(reference_id, None)
+                self._pdf_sync.request_signature_retry(reference_id)
                 self._pdf_sync.schedule(reference_id, password, immediate=True)
                 continue
             return dialog.clickedButton() == leave
 
     def _retry_pdf_sync(self) -> None:
+        if self.active_reference:
+            self._pdf_sync.request_signature_retry(self.active_reference.id)
         self._queue_pdf_sync(immediate=True)
 
     def _resolve_pdf_conflict(self) -> None:
@@ -2144,7 +2163,6 @@ class MainWindow(QMainWindow):
         self._selected_rects = []
         self._pending_area_note = ""
         self._refresh_current_page_annotations()
-        self.statusBar().showMessage("Saving annotation to PDF…")
         return True
 
     def _on_text_selection_cleared(self) -> None:
@@ -2282,7 +2300,8 @@ class MainWindow(QMainWindow):
             self.database.delete_annotation(self.active_reference.id, annotation.id)
         self._record_annotation_history("delete", deleted)
         self._refresh_current_page_annotations()
-        self.statusBar().showMessage(f"Saving erased annotations to PDF… Ctrl+Z restores them.")
+        if self.active_reference.id not in self._pdf_sync.signed_blocked:
+            self.statusBar().showMessage("Saving erased annotations to PDF… Ctrl+Z restores them.")
 
     def _eraser_hits(self, annotation: Annotation, path: list[tuple[float, float]], radius: float) -> bool:
         if annotation.kind == "page_note" and self._reader_image:
@@ -2416,7 +2435,6 @@ class MainWindow(QMainWindow):
             return
         self._sync_annotation_history_snapshot(annotation, updated)
         self._refresh_current_page_annotations()
-        self.statusBar().showMessage("Saving note changes to PDF…")
 
     def _change_annotation_color(self, annotation: Annotation, color: str) -> None:
         if not self.active_reference:
@@ -2433,7 +2451,6 @@ class MainWindow(QMainWindow):
             return
         self._sync_annotation_history_snapshot(annotation, updated)
         self._refresh_current_page_annotations()
-        self.statusBar().showMessage("Saving highlight color to PDF…")
 
     def _delete_annotation(self, annotation: Annotation) -> None:
         if not self.active_reference:
@@ -2441,7 +2458,6 @@ class MainWindow(QMainWindow):
         self.database.delete_annotation(self.active_reference.id, annotation.id)
         self._record_annotation_history("delete", [annotation])
         self._refresh_current_page_annotations()
-        self.statusBar().showMessage("Saving annotation deletion to PDF…")
 
     def _render_current_page(self, *, keep_current: bool = False) -> None:
         if not self.active_document or not self._reader_image:

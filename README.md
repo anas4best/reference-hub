@@ -95,7 +95,9 @@ Older Windows installations using the previous Linux-style directory are copied 
 
 The library stores PDF paths and metadata. Removing a reference leaves the PDF in place. Reading progress and annotations are stored per reference in SQLite. Reader annotations are also saved automatically as editable native PDF annotations in the original file. Existing reader annotations are synchronized when the reference is opened.
 
-Before the first write, Reference Hub creates a byte-for-byte backup beside the PDF with a `.reference-hub-<hash>.bak` suffix. Keep this backup if you need the original unannotated file. Saving requires write access and free space in the PDF's folder. Signed PDFs are not modified. If saving fails, changes remain in the library; use **Annotate → Retry PDF saving**. If both copies changed, use **Annotate → Resolve PDF save conflict** to choose which to keep. Choosing the library version backs up the current PDF first, and choosing the PDF version backs up the SQLite library first.
+Before the first write, Reference Hub creates a byte-for-byte backup beside the PDF with a `.reference-hub-<hash>.bak` suffix. Keep this backup if you need the original unannotated file. Saving requires write access and free space in the PDF's folder. Empty signature fields allow normal saving. For a PDF with a populated signature, the app asks before saving because the edit may invalidate the signature or be reported as a later change. Declining keeps annotations in the library only. Signed PDFs can only be saved incrementally after approval.
+
+If saving fails or you decline, use **Annotate → Retry PDF saving** to try again. If both copies changed, use **Annotate → Resolve PDF save conflict** to choose which to keep. Choosing the library version backs up the current PDF first, and choosing the PDF version backs up the SQLite library first.
 
 Reading analytics starts with recorded activity and does not infer historical sessions from saved page positions.
 
