@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import shutil
 from threading import Event
+from time import sleep
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
@@ -53,6 +54,18 @@ class TallFakeDocument(SmallFakeDocument):
 
     def text_geometry(self, page: int) -> PageTextGeometry:
         return PageTextGeometry(800, 1200, ())
+
+
+class CountingFakeDocument(SmallFakeDocument):
+    def __init__(self, render_delay: float = 0) -> None:
+        self.render_calls = []
+        self.render_delay = render_delay
+
+    def render(self, page: int, zoom: int) -> QImage:
+        self.render_calls.append((page, zoom))
+        if self.render_delay:
+            sleep(self.render_delay)
+        return super().render(page, zoom)
 
 
 def wait_for_render(window, app: QApplication, page: int, timeout_ms: int = 5000) -> None:
@@ -105,6 +118,88 @@ def make_reader(tmp_path: Path, monkeypatch, app: QApplication, document=None):
     window._show_page()
     wait_for_render(window, app, 1)
     return window, source, source_hash, ref_id, db_path
+
+
+def test_page_cache_reuses_recent_pages_and_prefetches_neighbors(tmp_path, monkeypatch, qapp):
+    document = CountingFakeDocument()
+    window, _, _, _, _ = make_reader(tmp_path, monkeypatch, qapp, document)
+    assert document.render_calls == [(1, 100)]
+
+    window._set_page(2)
+    wait_for_render(window, qapp, 2)
+    assert document.render_calls == [(1, 100), (2, 100)]
+
+    loop = QEventLoop()
+    poll = QTimer()
+    timeout = QTimer()
+    timeout.setSingleShot(True)
+    page_three_key = window._page_render_cache_key(3, window.zoom_percent)
+    poll.timeout.connect(lambda: loop.quit() if window._page_render_cache.contains(page_three_key) else None)
+    timeout.timeout.connect(loop.quit)
+    poll.start(10)
+    timeout.start(3000)
+    loop.exec()
+    poll.stop()
+    timeout.stop()
+    assert window._page_render_cache.contains(page_three_key)
+    assert document.render_calls.count((3, 100)) == 1
+    assert window._page_render_cache.bytes_used <= window._page_render_cache.limit_bytes
+
+    window._set_page(1)
+    wait_for_render(window, qapp, 1)
+    window._set_page(2)
+    wait_for_render(window, qapp, 2)
+    assert document.render_calls.count((1, 100)) == 1
+    assert document.render_calls.count((2, 100)) == 1
+    page_two_key = window._page_render_cache_key(2, 100)
+    window._refresh_current_page_annotations()
+    assert not window._page_render_cache.contains(page_two_key)
+    window._set_page(1)
+    wait_for_render(window, qapp, 1)
+    window._set_page(2)
+    wait_for_render(window, qapp, 2)
+    assert document.render_calls.count((2, 100)) == 2
+    window.close()
+    window._render_pool.waitForDone(5000)
+
+
+def test_page_render_cache_evicts_least_recently_used_within_memory_limit():
+    cache = main_window.PageRenderCache(limit_bytes=800)
+    image = QImage(10, 10, QImage.Format.Format_RGB32)
+    keys = [("doc", 1, 2, 3, 4, page, 100) for page in (1, 2, 3)]
+    cache.put(keys[0], image, None, None)
+    cache.put(keys[1], image, None, None)
+    assert cache.bytes_used == 800
+    assert cache.get(keys[0]) is not None  # make page 1 most recently used
+    cache.put(keys[2], image, None, None)
+    assert cache.contains(keys[0]) and not cache.contains(keys[1]) and cache.contains(keys[2])
+    assert cache.bytes_used <= cache.limit_bytes
+    cache.invalidate_page(1)
+    assert not cache.contains(keys[0]) and cache.bytes_used == 400
+
+
+def test_rapid_page_changes_keep_previous_image_and_discard_stale_display(tmp_path, monkeypatch, qapp):
+    document = CountingFakeDocument(render_delay=0.08)
+    window, _, _, _, _ = make_reader(tmp_path, monkeypatch, qapp, document)
+    displayed_pages = []
+    original_display = window._display_page_render
+
+    def record_display(generation, page, zoom, image, geometry, geometry_error, error):
+        displayed_pages.append(page)
+        return original_display(generation, page, zoom, image, geometry, geometry_error, error)
+
+    monkeypatch.setattr(window, "_display_page_render", record_display)
+    old_pixmap_key = window._reader_image.pixmap().cacheKey()
+    window._set_page(2)
+    assert window._reader_image.pixmap().cacheKey() == old_pixmap_key
+    assert window._reader_image.testAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+    window._set_page(3)
+    assert window._reader_image.pixmap().cacheKey() == old_pixmap_key
+    wait_for_render(window, qapp, 3)
+    assert displayed_pages == [3]
+    assert window._displayed_page == 3
+    window.close()
+    window._render_pool.waitForDone(5000)
 
 
 def send_mouse(widget, event_type, position: QPointF, button, buttons) -> None:
@@ -438,9 +533,9 @@ def test_real_pdf_zoom_controls_and_highlight_alignment(tmp_path, monkeypatch, q
     QTimer.singleShot(100, loop.quit)
     loop.exec()
     wait_for_render(window, qapp, 1)
-    assert window.zoom_percent == 125 and window._reader_image.pixmap().width() == 375
+    assert window.zoom_percent == 131 and window._reader_image.pixmap().width() == 393
     assert window._reader_image._page_rect_to_widget(rect).width() == pytest.approx(
-        (rect[2] - rect[0]) * 1.25, abs=1
+        (rect[2] - rect[0]) * 1.31, abs=1
     )
     reset.click()
     wait_for_render(window, qapp, 1)
@@ -491,11 +586,11 @@ def test_native_pinch_wheel_and_buttons_coexist(tmp_path, monkeypatch, qapp):
     pinch(window._reader_image, 0.10)
     settle(100)
     wait_for_render(window, qapp, 2)
-    assert window.zoom_percent == 182
+    assert window.zoom_percent == 189
     pinch(viewport, -0.10)
     settle(100)
     wait_for_render(window, qapp, 2)
-    assert window.zoom_percent == 163
+    assert window.zoom_percent == 166
     settle(260)
 
     def wheel(modifiers, delta):
@@ -509,7 +604,7 @@ def test_native_pinch_wheel_and_buttons_coexist(tmp_path, monkeypatch, qapp):
     wheel(Qt.KeyboardModifier.NoModifier, -120)
     qapp.processEvents()
     assert area.verticalScrollBar().value() > before
-    assert window.zoom_percent == 163
+    assert window.zoom_percent == 166
     label = window._reader_image
     local = QPointF(200, 400)
     event = QWheelEvent(local, QPointF(label.mapToGlobal(local.toPoint())), QPoint(), QPoint(0, -120),
@@ -536,7 +631,7 @@ def test_native_pinch_wheel_and_buttons_coexist(tmp_path, monkeypatch, qapp):
     wheel(Qt.KeyboardModifier.ControlModifier, 120)
     wait_for_render(window, qapp, 2)
     qapp.processEvents()
-    assert window.zoom_percent == 173
+    assert window.zoom_percent == 176
     host = area.widget()
     restored = host.mapFrom(viewport, point)
     assert restored.x() / host.width() == pytest.approx(fraction[0], abs=0.01)
@@ -731,7 +826,9 @@ def test_high_zoom_modes_controls_and_position(tmp_path, monkeypatch, qapp):
                 wait_for_render(window, qapp, 1)
                 assert window.zoom_percent == percent
                 pinch(0.99)
-                assert window.zoom_percent == round(percent * 0.99)
+                assert window.zoom_percent == round(
+                    percent * 0.99 ** main_window.NATIVE_PINCH_SENSITIVITY
+                )
                 pinch(1 / 0.99)
                 assert window.zoom_percent == percent
             zoom_out.click()

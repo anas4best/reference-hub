@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections import OrderedDict, deque
 from dataclasses import replace
 import math
 from pathlib import Path
@@ -336,6 +337,57 @@ DETAIL_ZOOM_THRESHOLD = 200
 DETAIL_TILE_SIZE = 1024
 READER_ZOOM_PRESETS = (60, 75, 90, 100, 110, 125, 150, 175, 200, 300, 500, 800, 1000)
 READER_ZOOM_STEP = 10
+NATIVE_PINCH_SENSITIVITY = 1.20
+PAGE_RENDER_CACHE_LIMIT = 128 * 1024 * 1024
+PAGE_PREFETCH_DELAY_MS = 120
+
+
+class PageRenderCache:
+    """Small byte-limited LRU of page rasters and their selectable text geometry."""
+
+    def __init__(self, limit_bytes: int = PAGE_RENDER_CACHE_LIMIT) -> None:
+        self.limit_bytes = limit_bytes
+        self.bytes_used = 0
+        self._items: OrderedDict[tuple, tuple[tuple[QImage, object, object], int]] = OrderedDict()
+
+    def get(self, key: tuple):
+        entry = self._items.get(key)
+        if entry is None:
+            return None
+        self._items.move_to_end(key)
+        return entry[0]
+
+    def contains(self, key: tuple) -> bool:
+        return key in self._items
+
+    def put(self, key: tuple, image: QImage, geometry: object, geometry_error: object) -> None:
+        if not isinstance(image, QImage) or image.isNull():
+            return
+        image_bytes = int(image.sizeInBytes())
+        geometry_bytes = 0
+        if isinstance(geometry, PageTextGeometry):
+            geometry_bytes = sum(64 + len(word.text.encode("utf-8")) for word in geometry.words)
+        size = image_bytes + geometry_bytes
+        if size > self.limit_bytes:
+            return
+        old = self._items.pop(key, None)
+        if old:
+            self.bytes_used -= old[1]
+        self._items[key] = ((image, geometry, geometry_error), size)
+        self.bytes_used += size
+        while self.bytes_used > self.limit_bytes and self._items:
+            _, (_, removed_size) = self._items.popitem(last=False)
+            self.bytes_used -= removed_size
+
+    def invalidate_page(self, page: int) -> None:
+        for key in tuple(self._items):
+            if len(key) > 5 and key[5] == page:
+                _, size = self._items.pop(key)
+                self.bytes_used -= size
+
+    def clear(self) -> None:
+        self._items.clear()
+        self.bytes_used = 0
 
 
 class ReaderScrollArea(QScrollArea):
@@ -367,7 +419,11 @@ class ReaderScrollArea(QScrollArea):
                 # Native zoom values describe the fractional change since the last event.
                 factor = 1.0 + event.value()
                 if math.isfinite(factor) and factor > 0:
-                    self.pinchRequested.emit(factor, event.globalPosition())
+                    # A small power curve makes the native touchpad gesture feel more
+                    # responsive while preserving its direction and continuous scaling.
+                    adjusted_factor = factor ** NATIVE_PINCH_SENSITIVITY
+                    if math.isfinite(adjusted_factor) and adjusted_factor > 0:
+                        self.pinchRequested.emit(adjusted_factor, event.globalPosition())
                 event.accept()
                 return True
         elif event.type() == QEvent.Type.Gesture:
@@ -453,31 +509,38 @@ class PdfRenderSignals(QObject):
 
 
 class PdfRenderTask(QRunnable):
-    def __init__(self, document: PdfDocument, page: int, zoom: int, generation: int) -> None:
+    def __init__(self, document: PdfDocument, page: int, zoom: int, generation: int,
+                 cache_key: tuple | None, *, prefetch: bool = False) -> None:
         super().__init__()
         self.setAutoDelete(False)
         self.document = document
         self.page = page
         self.zoom = zoom
         self.generation = generation
+        self.cache_key = cache_key
+        self.prefetch = prefetch
         self.signals = PdfRenderSignals()
 
     def run(self) -> None:
         geometry = None
         geometry_error = None
         try:
-            preview = getattr(self.document, "render_preview", None)
-            if self.zoom > DETAIL_ZOOM_THRESHOLD and callable(preview):
-                image = preview(self.page)
+            combined = getattr(self.document, "render_with_geometry", None)
+            if callable(combined):
+                image, geometry, geometry_error = combined(self.page, self.zoom)
             else:
-                preview_zoom = 100 if self.zoom > DETAIL_ZOOM_THRESHOLD else self.zoom
-                image = self.document.render(self.page, preview_zoom)
-            geometry_loader = getattr(self.document, "text_geometry", None)
-            if callable(geometry_loader):
-                try:
-                    geometry = geometry_loader(self.page)
-                except Exception as error:
-                    geometry_error = str(error)
+                preview = getattr(self.document, "render_preview", None)
+                if self.zoom > DETAIL_ZOOM_THRESHOLD and callable(preview):
+                    image = preview(self.page)
+                else:
+                    preview_zoom = 100 if self.zoom > DETAIL_ZOOM_THRESHOLD else self.zoom
+                    image = self.document.render(self.page, preview_zoom)
+                geometry_loader = getattr(self.document, "text_geometry", None)
+                if callable(geometry_loader):
+                    try:
+                        geometry = geometry_loader(self.page)
+                    except Exception as error:
+                        geometry_error = str(error)
             self.signals.finished.emit(
                 self.generation, self.page, self.zoom, image, geometry, geometry_error, None
             )
@@ -580,9 +643,16 @@ class MainWindow(QMainWindow):
         self._fullscreen_was_maximized = False
         self._render_pool = QThreadPool(self)
         self._render_pool.setMaxThreadCount(1)
+        self._page_render_cache = PageRenderCache()
+        self._page_prefetch_queue = deque()
+        self._page_prefetch_timer = QTimer(self)
+        self._page_prefetch_timer.setSingleShot(True)
+        self._page_prefetch_timer.timeout.connect(self._start_next_page_prefetch)
         self._render_generation = 0
         self._render_job_active = False
         self._active_render_task: PdfRenderTask | None = None
+        self._render_request_pending = False
+        self._page_direction = 1
         # Serialize MuPDF work with the page renderer.
         self._detail_pool = self._render_pool
         self._detail_generation = 0
@@ -2001,6 +2071,7 @@ class MainWindow(QMainWindow):
     def _refresh_current_page_annotations(self) -> None:
         if not self._reader_image or not self.active_reference:
             return
+        self._page_render_cache.invalidate_page(self.active_page)
         try:
             self._reader_image.set_annotations(
                 self.database.list_annotations(self.active_reference.id, self.active_page)
@@ -2015,9 +2086,10 @@ class MainWindow(QMainWindow):
             return
         # Local annotations are painted by the widget. Hide their native copies
         # in any subsequent raster render before the worker can save them.
-        self.active_document.set_managed_annotations(
-            self.active_document._managed_ids | managed_ids(self.database, self.active_reference.id)
-        )
+        managed = self.active_document._managed_ids | managed_ids(self.database, self.active_reference.id)
+        if managed != self.active_document._managed_ids:
+            self._page_render_cache.clear()
+            self.active_document.set_managed_annotations(managed)
         password = self.active_document.study_request().get("password")
         scheduled = self._pdf_sync.schedule(self.active_reference.id, password, immediate=immediate)
         self.statusBar().showMessage("Saving PDF annotations…" if scheduled else
@@ -2068,6 +2140,7 @@ class MainWindow(QMainWindow):
             ids = managed_ids(self.database, reference_id)
             previous = self.active_document._managed_ids
             self.active_document.set_managed_annotations(previous | ids)
+            self._page_render_cache.clear()
             if self._reader_image:
                 self._reader_image.set_annotations(self.database.list_annotations(reference_id, self.active_page))
                 self._refresh_annotations_panel()
@@ -2466,9 +2539,23 @@ class MainWindow(QMainWindow):
         self._record_annotation_history("delete", [annotation])
         self._refresh_current_page_annotations()
 
+    def _page_render_cache_key(self, page: int, zoom: int) -> tuple | None:
+        if not self.active_reference or not self.active_document:
+            return None
+        try:
+            path = self.active_reference.path
+            stat = path.stat()
+        except OSError:
+            return None
+        raster_zoom = 100 if zoom > DETAIL_ZOOM_THRESHOLD else zoom
+        return (str(path.resolve()), stat.st_dev, stat.st_ino, stat.st_size,
+                stat.st_mtime_ns, page, raster_zoom)
+
     def _render_current_page(self, *, keep_current: bool = False) -> None:
         if not self.active_document or not self._reader_image:
             return
+        self._page_prefetch_timer.stop()
+        self._page_prefetch_queue.clear()
         self._cancel_detail_render()
         self._render_generation += 1
         generation = self._render_generation
@@ -2480,7 +2567,13 @@ class MainWindow(QMainWindow):
         if hasattr(self, "progress_label"):
             self.progress_label.setText(f"Rendering page {self.active_page:,}…")
         pixmap = self._reader_image.pixmap()
-        if not (keep_current and pixmap and not pixmap.isNull()):
+        has_previous_page = bool(keep_current and pixmap and not pixmap.isNull())
+        self._reader_image.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, has_previous_page)
+        if has_previous_page:
+            self._reader_image.clear_selection()
+            self._selected_text = ""
+            self._selected_rects = []
+        else:
             self._reader_image.clear()
             self._reader_image.set_display_size(None)
             self._reader_image.set_page_geometry(None)
@@ -2497,23 +2590,39 @@ class MainWindow(QMainWindow):
                 page_host = self._reader_area.widget()
                 if page_host:
                     page_host.adjustSize()
-        if self._render_job_active:
+        cache_key = self._page_render_cache_key(self.active_page, self.zoom_percent)
+        cached = self._page_render_cache.get(cache_key) if cache_key is not None else None
+        if cached is not None:
+            self._render_request_pending = False
+            self._display_page_render(generation, self.active_page, self.zoom_percent, *cached, None)
             return
-        self._start_page_render(generation)
+        if self._render_job_active:
+            self._render_request_pending = True
+            return
+        self._render_request_pending = False
+        self._start_page_render(generation, cache_key=cache_key)
 
-    def _start_page_render(self, generation: int) -> None:
+    def _start_page_render(self, generation: int, *, page: int | None = None, zoom: int | None = None,
+                           cache_key: tuple | None = None, prefetch: bool = False) -> None:
         if not self.active_document or self.current_page != "reader":
+            return
+        page = self.active_page if page is None else page
+        zoom = self.zoom_percent if zoom is None else zoom
+        cache_key = cache_key or self._page_render_cache_key(page, zoom)
+        if prefetch and cache_key is None:
             return
         task = PdfRenderTask(
             self.active_document,
-            self.active_page,
-            self.zoom_percent,
+            page,
+            zoom,
             generation,
+            cache_key,
+            prefetch=prefetch,
         )
         task.signals.finished.connect(self._on_page_rendered)
         self._render_job_active = True
         self._active_render_task = task
-        self._render_pool.start(task)
+        self._render_pool.start(task, -1 if prefetch else 1)
 
     def _on_page_rendered(
         self,
@@ -2525,26 +2634,57 @@ class MainWindow(QMainWindow):
         geometry_error: object,
         error: object,
     ) -> None:
+        task = self._active_render_task
+        prefetch = bool(task and task.prefetch)
+        same_document = bool(task and task.document is self.active_document)
         self._render_job_active = False
         self._active_render_task = None
-        if generation != self._render_generation:
+        if (same_document and task.cache_key is not None and error is None
+                and isinstance(image, QImage) and not image.isNull()
+                and abs(page - self.active_page) <= 1):
+            self._page_render_cache.put(task.cache_key, image, geometry, geometry_error)
+
+        if prefetch:
+            if self._render_request_pending and self.active_document and self.current_page == "reader":
+                self._render_request_pending = False
+                self._render_current_page(keep_current=True)
+            else:
+                self._start_next_page_prefetch()
+            return
+
+        if (generation != self._render_generation or page != self.active_page or zoom != self.zoom_percent
+                or not same_document):
             if self.active_document and self.current_page == "reader":
-                self._start_page_render(self._render_generation)
+                if self._displayed_page == self.active_page and self._displayed_zoom == self.zoom_percent:
+                    self._render_request_pending = False
+                    self._schedule_page_prefetch()
+                else:
+                    self._render_current_page(keep_current=True)
             return
         if not self.active_document or self.current_page != "reader" or not self._reader_image:
             return
+        self._render_request_pending = False
+        self._display_page_render(generation, page, zoom, image, geometry, geometry_error, error)
+
+    def _display_page_render(self, generation: int, page: int, zoom: int, image: object,
+                             geometry: object, geometry_error: object, error: object) -> None:
+        if not self.active_document or self.current_page != "reader" or not self._reader_image:
+            return
         if error is not None:
+            self._reader_image.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, False)
             message = str(error)
             self._reader_image.setText(f"Couldn't render page {page:,}.")
             QMessageBox.warning(self, "Unable to display page", message)
             return
         if not isinstance(image, QImage) or image.isNull() or image.width() <= 0 or image.height() <= 0:
+            self._reader_image.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, False)
             message = "The PDF renderer returned an empty page image. Try another page or reopen the reference."
             self._reader_image.setText(f"Couldn't render page {page:,}.")
             QMessageBox.warning(self, "Unable to display page", message)
             return
         pixmap = QPixmap.fromImage(image)
         if pixmap.isNull():
+            self._reader_image.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, False)
             self._reader_image.setText(f"Couldn't display page {page:,}.")
             QMessageBox.warning(
                 self,
@@ -2570,6 +2710,7 @@ class MainWindow(QMainWindow):
                 self._zoom_anchor = None
                 return
             display_size = QSize(display_width, display_height)
+        self._reader_image.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, False)
         self._reader_image.set_display_size(display_size)
         self._reader_image.setFixedSize(display_size or pixmap.size())
         self._displayed_zoom, self._displayed_page = zoom, page
@@ -2613,6 +2754,36 @@ class MainWindow(QMainWindow):
             else:
                 self._reader_area.verticalScrollBar().setValue(0)
         self._schedule_detail_render()
+        self._schedule_page_prefetch()
+
+    def _schedule_page_prefetch(self) -> None:
+        self._page_prefetch_timer.stop()
+        self._page_prefetch_queue.clear()
+        if (not self.active_document or self.current_page != "reader"
+                or self._displayed_page != self.active_page or self._displayed_zoom != self.zoom_percent):
+            return
+        for page in (self.active_page + self._page_direction, self.active_page - self._page_direction):
+            if not 1 <= page <= self.page_total:
+                continue
+            key = self._page_render_cache_key(page, self.zoom_percent)
+            if key is not None and not self._page_render_cache.contains(key):
+                self._page_prefetch_queue.append((self.active_document, page, self.zoom_percent, key))
+        if self._page_prefetch_queue:
+            self._page_prefetch_timer.start(PAGE_PREFETCH_DELAY_MS)
+
+    def _start_next_page_prefetch(self) -> None:
+        if self._render_job_active or not self._page_prefetch_queue:
+            return
+        if not self.active_document or self.current_page != "reader":
+            self._page_prefetch_queue.clear()
+            return
+        while self._page_prefetch_queue:
+            document, page, zoom, key = self._page_prefetch_queue.popleft()
+            if document is not self.active_document or self._page_render_cache.contains(key):
+                continue
+            self._start_page_render(self._render_generation, page=page, zoom=zoom,
+                                    cache_key=key, prefetch=True)
+            return
 
     def _cancel_detail_render(self) -> None:
         self._detail_generation += 1
@@ -2793,17 +2964,20 @@ class MainWindow(QMainWindow):
         self._mode_anchor = None
         if not self.active_reference:
             return
+        previous_page = self.active_page
         self._cancel_pinch_zoom()
         self._zoom_anchor = None
         self._search_target = None
         self.active_page = max(1, min(self.page_total, page))
+        if self.active_page != previous_page:
+            self._page_direction = 1 if self.active_page > previous_page else -1
         if self._study_panel:
             self._study_panel.set_current_page(self.active_page)
         try:
             self.database.save_progress(self.active_reference.id, self.active_page)
         except Exception as error:
             self.statusBar().showMessage(f"Reading position couldn't be saved: {error}", 6000)
-        self._render_current_page()
+        self._render_current_page(keep_current=True)
 
     def _open_reference(self, reference_id: int) -> None:
         if not self._flush_notes():
@@ -2873,6 +3047,10 @@ class MainWindow(QMainWindow):
     def _release_document(self) -> None:
         self._cancel_pinch_zoom()
         self._cancel_detail_render()
+        self._page_prefetch_timer.stop()
+        self._page_prefetch_queue.clear()
+        self._page_render_cache.clear()
+        self._render_request_pending = False
         self._mode_transition += 1
         self._mode_anchor = None
         self._zoom_anchor = None

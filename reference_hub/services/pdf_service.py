@@ -161,6 +161,19 @@ class PdfDocument:
             if name.startswith("ReferenceHub:") and name[13:] in self._managed_ids:
                 page.delete_annot(annotation)
 
+    @staticmethod
+    def _geometry_from_fitz_page(page) -> PageTextGeometry:
+        rect = page.rect
+        words_list = []
+        # Preserve text blocks; sorting by position interleaves neighboring columns.
+        for word in page.get_text("words", sort=False):
+            if len(word) < 5 or not str(word[4]).strip():
+                continue
+            word_rect = fitz.Rect(word[:4]) * page.rotation_matrix
+            words_list.append(PdfWord(str(word[4]), float(word_rect.x0), float(word_rect.y0),
+                                      float(word_rect.x1), float(word_rect.y1)))
+        return PageTextGeometry(float(rect.width), float(rect.height), tuple(words_list))
+
     def render(self, page_number: int, zoom_percent: int) -> QImage:
         if self._closed:
             raise PdfError("This PDF is no longer open. Reopen the reference and try again.")
@@ -216,6 +229,51 @@ class PdfDocument:
                 annots=True,
             )
             return _pixmap_image(pixmap)
+        except PdfError:
+            raise
+        except Exception as error:
+            raise PdfError(f"This page couldn't be rendered.\n\n{error}") from error
+        finally:
+            if document is not None:
+                document.close()
+
+    def render_with_geometry(self, page_number: int, zoom_percent: int):
+        """Render a page and extract selectable text while the same MuPDF page is loaded."""
+        if self._closed:
+            raise PdfError("This PDF is no longer open. Reopen the reference and try again.")
+        if not self._uses_fitz:
+            preview_zoom = 100 if zoom_percent > 200 else zoom_percent
+            image = self.render(page_number, preview_zoom)
+            try:
+                return image, self.text_geometry(page_number), None
+            except Exception as error:
+                return image, None, str(error)
+
+        page_index = max(0, min(self.page_count - 1, page_number - 1))
+        document = None
+        try:
+            document = fitz.open(str(self._path))
+            if document.needs_pass and (
+                not self._password or not document.authenticate(self._password)
+            ):
+                raise PdfError("This PDF is password-protected. The password was not accepted.")
+            page = document.load_page(page_index)
+            self._hide_managed(page)
+            if zoom_percent > 200:
+                area = page.rect.width * page.rect.height
+                scale = min(1.0, (4_000_000 / max(1, area)) ** 0.5)
+            else:
+                scale = max(1, min(1000, zoom_percent)) / 100
+            pixmap = page.get_pixmap(matrix=fitz.Matrix(scale, scale), colorspace=fitz.csRGB,
+                                     alpha=False, annots=True)
+            image = _pixmap_image(pixmap)
+            try:
+                geometry = self._geometry_from_fitz_page(page)
+                geometry_error = None
+            except Exception as error:
+                geometry = None
+                geometry_error = str(error)
+            return image, geometry, geometry_error
         except PdfError:
             raise
         except Exception as error:
@@ -307,28 +365,7 @@ class PdfDocument:
                 ):
                     raise PdfError("This PDF is password-protected. The password was not accepted.")
                 page = document.load_page(page_number - 1)
-                rect = page.rect
-                words_list = []
-                # Preserve the PDF's text blocks. Sorting individual words by
-                # position interleaves neighboring columns on the same row.
-                for word in page.get_text("words", sort=False):
-                    if len(word) < 5 or not str(word[4]).strip():
-                        continue
-                    # Text extraction uses unrotated page coordinates; the pixmap
-                    # displays the page rotation, so transform boxes before mapping
-                    # them onto the rendered image.
-                    word_rect = fitz.Rect(word[:4]) * page.rotation_matrix
-                    words_list.append(
-                        PdfWord(
-                            str(word[4]),
-                            float(word_rect.x0),
-                            float(word_rect.y0),
-                            float(word_rect.x1),
-                            float(word_rect.y1),
-                        )
-                    )
-                words = tuple(words_list)
-                return PageTextGeometry(float(rect.width), float(rect.height), words)
+                return self._geometry_from_fitz_page(page)
             except PdfError:
                 raise
             except Exception as error:
