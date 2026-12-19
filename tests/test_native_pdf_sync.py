@@ -41,6 +41,18 @@ def owned(source):
 def test_native_annotations_round_trip_without_backups(library):
     db, ref, source = library
     original = source.read_bytes()
+    file_stat = source.stat()
+    os.utime(source, ns=(file_stat.st_atime_ns, file_stat.st_mtime_ns - 5_000_000_000))
+    original_stat = source.stat()
+    original_identity = (original_stat.st_dev, original_stat.st_ino)
+    with fitz.open(str(source)) as original_document:
+        original_id_kind, original_id_text = original_document.xref_get_key(-1, "ID")
+        original_ids = [item.strip("<>") for item in original_id_text.strip("[]").split("><")]
+        assert original_id_kind == "array" and len(original_ids) == 2
+        original_page_tree = original_document.xref_get_key(original_document.pdf_catalog(), "Pages")
+        original_page_xrefs = [page.xref for page in original_document]
+        original_metadata = original_document.metadata
+        original_xref_length = original_document.xref_length()
     rect = [(35, 55, 95, 73), (100, 55, 150, 73)]
     ids = {}
     for kind in ("highlight", "underline", "strikeout", "text_note", "page_note", "area_note", "pin_note", "pen"):
@@ -52,7 +64,22 @@ def test_native_annotations_round_trip_without_backups(library):
             [(20, 30), (35, 45), (60, 32)] if kind == "pen" else None,
         )
     result = sync.sync_reference(db, ref)
-    assert result["written"] and source.read_bytes() != original
+    assert result["written"] and result["method"] == "incremental"
+    assert source.read_bytes() != original and source.read_bytes().startswith(original)
+    saved_stat = source.stat()
+    assert (saved_stat.st_dev, saved_stat.st_ino) == original_identity
+    assert saved_stat.st_size > original_stat.st_size
+    assert saved_stat.st_mtime_ns != original_stat.st_mtime_ns
+    with fitz.open(str(source)) as saved_document:
+        saved_id_kind, saved_id_text = saved_document.xref_get_key(-1, "ID")
+        saved_ids = [item.strip("<>") for item in saved_id_text.strip("[]").split("><")]
+        assert saved_id_kind == "array" and len(saved_ids) == 2
+        assert saved_ids[0] == original_ids[0]
+        assert saved_ids[1] != original_ids[1]
+        assert saved_document.xref_get_key(saved_document.pdf_catalog(), "Pages") == original_page_tree
+        assert [page.xref for page in saved_document] == original_page_xrefs
+        assert saved_document.metadata == original_metadata
+        assert saved_document.xref_length() > original_xref_length
     assert not sync.has_pending(db, ref)
     native = owned(source)
     assert len(native) == 8
@@ -68,10 +95,25 @@ def test_native_annotations_round_trip_without_backups(library):
     db.update_annotation(ref, ids["text_note"], content="Edited note")
     db.delete_annotation(ref, ids["underline"])
     assert sync.sync_reference(db, ref)["written"]
+    assert (source.stat().st_dev, source.stat().st_ino) == original_identity
     assert len(owned(source)) == 7
     assert any(item[2]["content"] == "Edited note" for item in owned(source))
     assert not list(source.parent.glob("*.bak"))
     assert not list(source.parent.glob(".reference-hub-*.pdf"))
+
+
+def test_sync_without_annotation_changes_does_not_rewrite_pdf(library):
+    db, ref, source = library
+    original = source.read_bytes()
+    original_stat = source.stat()
+
+    result = sync.sync_reference(db, ref)
+
+    current = source.stat()
+    assert not result["written"]
+    assert source.read_bytes() == original
+    assert (current.st_dev, current.st_ino) == (original_stat.st_dev, original_stat.st_ino)
+    assert current.st_size == original_stat.st_size
 
 
 def test_transfer_import_and_external_edit(library, tmp_path):
@@ -167,6 +209,34 @@ def test_interrupted_finalize_recovers_without_duplicate(library, monkeypatch):
     assert len(owned(source)) == 1 and not sync.has_pending(db, ref)
 
 
+def test_interrupted_partial_incremental_append_recovers_safely(library, monkeypatch):
+    db, ref, source = library
+    original = source.read_bytes()
+    db.add_annotation(ref, 1, "highlight", "State", "State", "yellow", [(35, 55, 65, 73)])
+    real_append = sync._append_incremental_update
+
+    def interrupt_after_partial_append(path, temporary, stage):
+        delta = sync._incremental_delta(temporary, stage["source_size"],
+                                        stage["source_hash"], stage["target_hash"])
+        with path.open("ab") as stream:
+            stream.write(delta[:32])
+            stream.flush()
+        raise sync._IncrementalRecoveryRequired("simulated interruption")
+
+    monkeypatch.setattr(sync, "_append_incremental_update", interrupt_after_partial_append)
+    with pytest.raises(sync._IncrementalRecoveryRequired):
+        sync.sync_reference(db, ref)
+    assert source.read_bytes().startswith(original)
+    assert len(source.read_bytes()) == len(original) + 32
+    assert sync.has_pending(db, ref)
+    assert not list(source.parent.glob(".reference-hub-*.pdf"))
+    monkeypatch.setattr(sync, "_append_incremental_update", real_append)
+    result = sync.sync_reference(db, ref)
+    assert result["written"] and source.read_bytes().startswith(original)
+    assert len(owned(source)) == 1 and not sync.has_pending(db, ref)
+    assert not list(source.parent.glob(".reference-hub-*.pdf"))
+
+
 def test_encrypted_pdf_keeps_password_and_text(tmp_path):
     source = tmp_path / "Encrypted.pdf"
     with fitz.open() as pdf:
@@ -228,7 +298,8 @@ def test_full_rewrite_fallback_preserves_document(library, monkeypatch):
     db, ref, source = library
     db.add_annotation(ref, 1, "page_note", "Review")
     monkeypatch.setattr(fitz.Document, "can_save_incrementally", lambda self: False)
-    assert sync.sync_reference(db, ref)["written"]
+    result = sync.sync_reference(db, ref)
+    assert result["written"] and result["method"] == "full-rewrite"
     with fitz.open(str(source)) as pdf:
         assert pdf.get_toc() == [[1, "Chapter one", 1]]
         assert pdf.metadata["title"] == "Engineering book"
@@ -247,7 +318,6 @@ def test_empty_signature_field_allows_automatic_save(tmp_path):
         widget.rect = fitz.Rect(20, 100, 150, 130)
         page.add_widget(widget)
         assert pdf.get_sigflags() > 0
-        assert not sync.has_populated_signature(pdf)
         pdf.save(str(source))
     original = source.read_bytes()
     db = LibraryDatabase(tmp_path / "library.sqlite3")
@@ -263,105 +333,74 @@ def test_empty_signature_field_allows_automatic_save(tmp_path):
     sync.sync_reference(db, ref)
     assert not owned(source)
     with fitz.open(str(source)) as pdf:
-        assert pdf.get_sigflags() > 0 and not sync.has_populated_signature(pdf)
+        assert pdf.get_sigflags() > 0
         assert "State space" in pdf[0].get_text()
 
 
-def test_empty_signature_placeholder_is_not_a_signature():
-    with fitz.open() as pdf:
-        page = pdf.new_page()
-        widget = fitz.Widget()
-        widget.field_name = "Signature"
-        widget.field_type = fitz.PDF_WIDGET_TYPE_SIGNATURE
-        widget.rect = fitz.Rect(20, 100, 150, 130)
-        page.add_widget(widget)
-        field = next(page.widgets())
-        pdf.xref_set_key(field.xref, "V", "<< /Type /Sig /ByteRange [0 0 0 0] /Contents <00000000> >>")
-        assert not sync.has_populated_signature(pdf)
-
-
-def test_catalog_signature_without_visible_widget_is_detected():
-    with fitz.open() as pdf:
-        pdf.new_page()
-        signature = pdf.get_new_xref()
-        pdf.update_object(signature, "<< /Type /Sig /ByteRange [0 10 20 30] /Contents <0102> >>")
-        pdf.xref_set_key(pdf.pdf_catalog(), "Perms", f"<< /DocMDP {signature} 0 R >>")
-        assert sync.has_populated_signature(pdf)
-
-
-def test_signed_pdf_requires_exact_revision_approval(tmp_path):
-    source = tmp_path / "Signed.pdf"
-    shutil.copyfile(SIGNED_PDF, source)
-    original = source.read_bytes()
-    with fitz.open(str(source)) as pdf:
-        assert sync.has_populated_signature(pdf)
-    db = LibraryDatabase(tmp_path / "library.sqlite3")
-    ref = db.add_reference("Signed", source, db.categories()[0]["id"])
-    db.add_annotation(ref, 1, "page_note", "Review")
-    with pytest.raises(sync.SignedPdfError) as denied:
-        sync.sync_reference(db, ref)
-    assert source.read_bytes() == original and sync.has_pending(db, ref)
-    with pytest.raises(sync.SignedPdfError):
-        sync.sync_reference(db, ref, signed_approval="not-this-revision")
-    result = sync.sync_reference(db, ref, signed_approval=denied.value.source_hash)
-    assert result["written"] and source.read_bytes().startswith(original)
-    assert not list(source.parent.glob("*.bak"))
-    assert len(owned(source)) == 1 and not sync.has_pending(db, ref)
-
-
-def test_signed_pdf_reader_decline_then_approve(tmp_path, monkeypatch):
+def test_signed_pdf_highlight_autosaves_without_confirmation(tmp_path, monkeypatch):
     os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
-    from PySide6.QtCore import QTimer
     from PySide6.QtWidgets import QApplication, QMessageBox
     import reference_hub.ui.main_window as main_window
 
     source = tmp_path / "Signed.pdf"
     shutil.copyfile(SIGNED_PDF, source)
     original = source.read_bytes()
+    original_stat = source.stat()
+    with fitz.open(str(source)) as pdf:
+        original_id_kind, original_id_text = pdf.xref_get_key(-1, "ID")
+        original_ids = [item.strip("<>") for item in original_id_text.strip("[]").split("><")]
+        signatures = []
+        for page in pdf:
+            for widget in page.widgets() or ():
+                if widget.field_type == fitz.PDF_WIDGET_TYPE_SIGNATURE:
+                    value_kind, value = pdf.xref_get_key(widget.xref, "V")
+                    if value_kind == "xref":
+                        signature_xref = int(value.split()[0])
+                        range_kind, byte_range = pdf.xref_get_key(signature_xref, "ByteRange")
+                        contents_kind, contents = pdf.xref_get_key(signature_xref, "Contents")
+                        signatures.append((range_kind, byte_range, contents_kind, contents))
+        assert pdf.get_sigflags() > 0 and original_id_kind == "array"
+        assert len(signatures) == 2
+        assert all(kind == "array" and contents_kind == "string"
+                   and any(int(value) for value in byte_range.strip("[]").split())
+                   and contents.strip("<>").strip("0")
+                   for kind, byte_range, contents_kind, contents in signatures)
     db = LibraryDatabase(tmp_path / "library.sqlite3")
     ref = db.add_reference("Signed", source, db.categories()[0]["id"])
     app = QApplication.instance() or QApplication([])
     monkeypatch.setattr(main_window, "LibraryDatabase", lambda: LibraryDatabase(db.path))
-    answers = []
-    timer = QTimer()
-    timer.setInterval(20)
-    def answer_dialog():
-        dialog = app.activeModalWidget()
-        if isinstance(dialog, QMessageBox) and dialog.windowTitle() == "Edit a signed PDF?":
-            timer.stop()
-            choice = QMessageBox.StandardButton.No if not answers else QMessageBox.StandardButton.Yes
-            answers.append("no" if not answers else "yes")
-            dialog.button(choice).click()
-    timer.timeout.connect(answer_dialog)
+    with fitz.open(str(source)) as pdf:
+        assert pdf.get_sigflags() > 0
+    confirmation_calls = []
+    monkeypatch.setattr(
+        QMessageBox, "question",
+        lambda *args, **kwargs: confirmation_calls.append((args, kwargs)) or QMessageBox.StandardButton.No,
+    )
     window = main_window.MainWindow()
     window.show()
     window._open_reference(ref)
     try:
         assert window._pdf_sync.flush(ref)
-        db.add_annotation(ref, 1, "page_note", "Review")
+        with fitz.open(str(source)) as pdf:
+            text_rect = pdf[0].search_for("Hello World")[0]
+        db.add_annotation(ref, 1, "highlight", "Hello World", "Hello World", "yellow", [tuple(text_rect)])
         window._refresh_current_page_annotations()
-        timer.start()
-        assert not window._pdf_sync.flush(ref, timeout_ms=15000)
-        assert answers == ["no"] and source.read_bytes() == original
-        assert sync.has_pending(db, ref)
-        assert "only" in window.statusBar().currentMessage()
-        window._retry_pdf_sync()
-        timer.start()
         assert window._pdf_sync.flush(ref, timeout_ms=15000)
-        assert answers == ["no", "yes"] and not sync.has_pending(db, ref)
-        assert source.read_bytes().startswith(original)
-        note = db.list_annotations(ref)[0]
-        db.update_annotation(ref, note.id, content="Updated")
-        window._refresh_current_page_annotations()
-        assert window._pdf_sync.flush(ref)
-        assert answers == ["no", "yes"]
-        window._close_reader()
-        window._open_reference(ref)
-        assert window._pdf_sync.flush(ref)
-        assert db.list_annotations(ref)[0].content == "Updated"
         app.processEvents()
+        assert confirmation_calls == []
+        assert not sync.has_pending(db, ref)
+        assert source.read_bytes() != original and source.read_bytes().startswith(original)
+        saved_stat = source.stat()
+        assert (saved_stat.st_dev, saved_stat.st_ino) == (original_stat.st_dev, original_stat.st_ino)
+        assert saved_stat.st_size > original_stat.st_size
+        with fitz.open(str(source)) as pdf:
+            saved_id_kind, saved_id_text = pdf.xref_get_key(-1, "ID")
+            saved_ids = [item.strip("<>") for item in saved_id_text.strip("[]").split("><")]
+            assert saved_id_kind == "array" and saved_ids[0] == original_ids[0]
+        assert not list(source.parent.glob("*.bak"))
+        assert len(owned(source)) == 1 and owned(source)[0][1] == "Highlight"
+        assert source.read_bytes().startswith(original)
     finally:
-        timer.stop()
         window.close()
         window._render_pool.waitForDone(8000)
 
@@ -390,18 +429,23 @@ def test_poppler_renders_native_highlight_and_preserves_text(library, tmp_path):
     assert "State space representation" in text
 
 
-def test_failed_replace_and_conflict_recovery(library, monkeypatch):
+def test_failed_incremental_append_and_conflict_recovery(library, monkeypatch):
     db, ref, source = library
     original = source.read_bytes()
     item = db.add_annotation(ref, 1, "highlight", "State", "State", "yellow", [(35, 55, 65, 73)])
-    real_replace = sync.os.replace
-    def fail_replace(*args):
+    real_write = sync.os.write
+    writes = 0
+    def fail_after_partial_write(descriptor, value):
+        nonlocal writes
+        writes += 1
+        if writes == 1:
+            return real_write(descriptor, bytes(value[:32]))
         raise PermissionError("File locked")
-    monkeypatch.setattr(sync.os, "replace", fail_replace)
-    with pytest.raises(PermissionError):
+    monkeypatch.setattr(sync.os, "write", fail_after_partial_write)
+    with pytest.raises(sync.SyncError, match="original file was restored"):
         sync.sync_reference(db, ref)
     assert source.read_bytes() == original and sync.has_pending(db, ref)
-    monkeypatch.setattr(sync.os, "replace", real_replace)
+    monkeypatch.setattr(sync.os, "write", real_write)
     assert sync.sync_reference(db, ref)["written"]
     db.update_annotation(ref, item, color="blue")
     with fitz.open(str(source)) as pdf:

@@ -1,4 +1,4 @@
-"""Launch Reference Hub."""
+"""Launch Reference Hub ."""
 
 from __future__ import annotations
 

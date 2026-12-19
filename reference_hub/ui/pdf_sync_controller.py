@@ -14,7 +14,6 @@ from reference_hub.services.native_pdf_sync import has_pending
 
 class PdfSyncController(QObject):
     completed = Signal(int, bool, str, bool)
-    signatureRequired = Signal(int, str)
     idle = Signal()
 
     def __init__(self, database, parent=None):
@@ -23,9 +22,6 @@ class PdfSyncController(QObject):
         self.queue = OrderedDict()
         self.current = None
         self.errors = {}
-        self.signed_blocked = {}
-        self.signed_approvals = {}
-        self.signed_resolutions = {}
         self.process = QProcess(self)
         self.process.started.connect(self._send)
         self.process.finished.connect(self._finished)
@@ -35,25 +31,10 @@ class PdfSyncController(QObject):
         self.timer.timeout.connect(self._start_next)
 
     def schedule(self, reference_id: int, password=None, resolution=None, *, immediate=False):
-        if reference_id in self.signed_blocked:
-            return False
-        if resolution is None:
-            resolution = self.signed_resolutions.pop(reference_id, None)
         self.queue[reference_id] = (password, resolution)
         self.errors.pop(reference_id, None)
         self.timer.start(0 if immediate else 500)
         return True
-
-    def request_signature_retry(self, reference_id: int):
-        self.signed_blocked.pop(reference_id, None)
-        self.errors.pop(reference_id, None)
-
-    def approve_signed(self, reference_id: int, source_hash: str, password=None):
-        if self.signed_blocked.get(reference_id) != source_hash:
-            return
-        self.signed_approvals[reference_id] = source_hash
-        self.request_signature_retry(reference_id)
-        self.schedule(reference_id, password, self.signed_resolutions.pop(reference_id, None), immediate=True)
 
     def _start_next(self):
         if self.current is not None:
@@ -64,8 +45,7 @@ class PdfSyncController(QObject):
         reference_id, (password, resolution) = self.queue.popitem(last=False)
         self.current = (reference_id, password, resolution)
         self.request = {"database": str(self.database.path), "reference": reference_id,
-                        "password": password, "resolution": resolution,
-                        "signed_approval": self.signed_approvals.get(reference_id)}
+                        "password": password, "resolution": resolution}
         if getattr(sys, "frozen", False):
             program, arguments = sys.executable, ["--pdf-sync-worker"]
         else:
@@ -101,22 +81,10 @@ class PdfSyncController(QObject):
         ok = bool(result.get("ok"))
         message = result.get("message", "") if not ok else ("PDF saved" if result.get("written") else "PDF annotations up to date")
         conflict = bool(result.get("conflict"))
-        if result.get("signed_hash"):
-            source_hash = result["signed_hash"]
-            self.signed_blocked[reference_id] = source_hash
-            self.signed_resolutions[reference_id] = resolution
-            self.signed_approvals.pop(reference_id, None)
-            self.errors[reference_id] = (message, False)
-            self.queue.pop(reference_id, None)
-            self.signatureRequired.emit(reference_id, source_hash)
-            self.timer.start(0)
-            return
         if not ok:
             self.errors[reference_id] = (message, conflict)
             self.queue.pop(reference_id, None)
         else:
-            if result.get("written") and reference_id in self.signed_approvals:
-                self.signed_approvals[reference_id] = result["file_hash"]
             if has_pending(self.database, reference_id):
                 self.queue.setdefault(reference_id, (password, None))
                 message = "Saving PDF annotations…"
@@ -124,8 +92,6 @@ class PdfSyncController(QObject):
         self.timer.start(0)
 
     def flush(self, reference_id: int, password=None, resolution=None, timeout_ms=180_000) -> bool:
-        if reference_id in self.signed_blocked:
-            return False
         if resolution is not None or has_pending(self.database, reference_id):
             self.schedule(reference_id, password, resolution, immediate=True)
         if self.current is None and not self.queue:

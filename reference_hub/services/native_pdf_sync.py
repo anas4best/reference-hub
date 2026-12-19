@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 from contextlib import contextmanager
 from dataclasses import asdict
 import hashlib
@@ -29,69 +30,185 @@ class SyncConflict(SyncError):
     """The PDF and the library have conflicting changes."""
 
 
-class SignedPdfError(SyncError):
-    """Saving requires explicit consent for this exact PDF revision."""
-
-    def __init__(self, source_hash: str):
-        super().__init__("This PDF contains a digital signature. Editing it may invalidate the signature.")
-        self.source_hash = source_hash
-
-
-def _references(value: str) -> list[int]:
-    return [int(number) for number in re.findall(r"(\d+)\s+\d+\s+R\b", value)]
-
-
-def _signature_value(document, owner: int, key: str) -> bool:
-    """Recognize a populated signature dictionary without validating its signer."""
-    kind, value = document.xref_get_key(owner, key)
-    if kind == "null":
-        return False
-    if kind == "xref":
-        target = int(value.split()[0])
-        read = lambda name: document.xref_get_key(target, name)
-    elif kind == "dict":
-        read = lambda name: document.xref_get_key(owner, key + "/" + name)
-    else:
-        # An unexpected nonempty value is treated conservatively.
-        return True
-    range_kind, byte_range = read("ByteRange")
-    content_kind, contents = read("Contents")
-    if range_kind == "array" and any(int(n) for n in re.findall(r"\d+", byte_range)):
-        return True
-    if content_kind == "string" and any(ord(character) != 0 for character in contents):
-        return True
-    # A signature dictionary with neither a byte range nor contents is ambiguous.
-    return range_kind == "null" and content_kind == "null"
-
-
-def has_populated_signature(document) -> bool:
-    """Inspect form values and certification references. SigFlags alone only indicates fields."""
-    catalog = document.pdf_catalog()
-    kind, fields = document.xref_get_key(catalog, "AcroForm/Fields")
-    stack = [(xref, None) for xref in _references(fields)] if kind == "array" else []
-    visited = set()
-    while stack:
-        xref, inherited_type = stack.pop()
-        if xref in visited:
-            continue
-        visited.add(xref)
-        field_kind, field_type = document.xref_get_key(xref, "FT")
-        field_type = field_type if field_kind == "name" else inherited_type
-        if field_type == "/Sig" and _signature_value(document, xref, "V"):
-            return True
-        kids_kind, kids = document.xref_get_key(xref, "Kids")
-        if kids_kind == "array":
-            stack.extend((child, field_type) for child in _references(kids))
-    permission_kind, _ = document.xref_get_key(catalog, "Perms/DocMDP")
-    return permission_kind != "null" and _signature_value(document, catalog, "Perms/DocMDP")
-
-
 def file_hash(path: Path) -> str:
     digest = hashlib.sha256()
     with path.open("rb") as stream:
         for chunk in iter(lambda: stream.read(1024 * 1024), b""):
             digest.update(chunk)
     return digest.hexdigest()
+
+
+def _identity(stat_result) -> tuple[int, int]:
+    return stat_result.st_dev, stat_result.st_ino
+
+
+def _hash_prefix(path: Path, length: int) -> str:
+    digest = hashlib.sha256()
+    remaining = length
+    with path.open("rb") as stream:
+        while remaining:
+            chunk = stream.read(min(1024 * 1024, remaining))
+            if not chunk:
+                raise SyncConflict("The PDF changed while preparing an incremental save. Retry.")
+            digest.update(chunk)
+            remaining -= len(chunk)
+    return digest.hexdigest()
+
+
+def _hash_fd_prefix(descriptor: int, length: int) -> str:
+    digest = hashlib.sha256()
+    os.lseek(descriptor, 0, os.SEEK_SET)
+    remaining = length
+    while remaining:
+        chunk = os.read(descriptor, min(1024 * 1024, remaining))
+        if not chunk:
+            raise SyncConflict("The original PDF changed while saving annotations.")
+        digest.update(chunk)
+        remaining -= len(chunk)
+    return digest.hexdigest()
+
+
+def _incremental_delta(temporary: Path, source_size: int, source_hash: str,
+                       target_hash: str) -> bytes:
+    if _hash_prefix(temporary, source_size) != source_hash or file_hash(temporary) != target_hash:
+        raise SyncError("The prepared incremental PDF update failed validation. The original was not changed.")
+    with temporary.open("rb") as stream:
+        stream.seek(source_size)
+        delta = stream.read()
+    if not delta:
+        raise SyncError("The PDF library produced an empty incremental update. The original was not changed.")
+    return delta
+
+
+def _journaled_delta(stage: dict) -> bytes:
+    try:
+        delta = base64.b64decode(stage["incremental_delta"], validate=True)
+    except (KeyError, TypeError, ValueError) as error:
+        raise SyncError("The staged incremental PDF update is unavailable or invalid.") from error
+    if (len(delta) != stage.get("target_size", 0) - stage.get("source_size", 0)
+            or hashlib.sha256(delta).hexdigest() != stage.get("delta_hash")):
+        raise SyncError("The staged incremental PDF update failed its integrity check.")
+    return delta
+
+
+class _IncrementalRecoveryRequired(SyncError):
+    """An append failed and its journal entry must be kept for safe recovery."""
+
+
+def _append_incremental_update(path: Path, temporary: Path, stage: dict) -> None:
+    """Append a validated PyMuPDF incremental revision without replacing the original file."""
+    source_size = stage["source_size"]
+    target_size = stage["target_size"]
+    source_hash = stage["source_hash"]
+    target_hash = stage["target_hash"]
+    expected_identity = tuple(stage["source_identity"])
+    delta = _incremental_delta(temporary, source_size, source_hash, target_hash)
+    if delta != _journaled_delta(stage):
+        raise SyncError("The staged incremental PDF update differs from the validated update. "
+                        "The original was not changed.")
+    if source_size + len(delta) != target_size:
+        raise SyncError("The prepared incremental PDF update has an unexpected size. The original was not changed.")
+
+    try:
+        current = path.stat()
+    except OSError as error:
+        raise SyncError("The original PDF is no longer accessible. The annotation changes remain pending.") from error
+    if (_identity(current) != expected_identity or current.st_size != source_size
+            or file_hash(path) != source_hash):
+        raise SyncConflict("The PDF changed before the incremental update. Your edits remain pending.")
+
+    descriptor = os.open(path, os.O_RDWR | os.O_APPEND)
+    try:
+        before = os.fstat(descriptor)
+        if _identity(before) != expected_identity or before.st_size != source_size:
+            raise SyncConflict("The PDF changed before the incremental update. Your edits remain pending.")
+        if _hash_fd_prefix(descriptor, source_size) != source_hash:
+            raise SyncConflict("The PDF changed before the incremental update. Your edits remain pending.")
+
+        offset = 0
+        try:
+            view = memoryview(delta)
+            while offset < len(view):
+                written = os.write(descriptor, view[offset:])
+                if written <= 0:
+                    raise OSError("The incremental PDF update could not be fully written.")
+                offset += written
+            os.fsync(descriptor)
+            after = os.fstat(descriptor)
+            if (_identity(after) != expected_identity or after.st_size != target_size
+                    or file_hash(path) != target_hash):
+                raise SyncConflict("The PDF changed while the incremental update was being saved. "
+                                   "Your edits remain pending.")
+        except BaseException as error:
+            # A short or failed write can be rolled back only while the existing bytes and
+            # appended suffix still exactly match our staged update.
+            try:
+                current = os.fstat(descriptor)
+                appended = current.st_size - source_size
+                if (source_size <= current.st_size <= target_size
+                        and _identity(current) == expected_identity
+                        and _hash_fd_prefix(descriptor, source_size) == source_hash):
+                    os.lseek(descriptor, source_size, os.SEEK_SET)
+                    suffix = bytearray()
+                    while len(suffix) < appended:
+                        chunk = os.read(descriptor, appended - len(suffix))
+                        if not chunk:
+                            break
+                        suffix.extend(chunk)
+                    if bytes(suffix) == delta[:appended]:
+                        os.ftruncate(descriptor, source_size)
+                        os.fsync(descriptor)
+                        raise SyncError("The incremental PDF save failed; the original file was restored. "
+                                        "Your annotations remain pending.") from error
+            except SyncError:
+                raise
+            except BaseException:
+                pass
+            raise _IncrementalRecoveryRequired(
+                "The incremental PDF save was interrupted and could not be rolled back safely. "
+                "The original file and pending annotations were preserved for recovery."
+            ) from error
+    finally:
+        os.close(descriptor)
+
+
+def _recover_incremental_stage(database: LibraryDatabase, reference_id: int, path: Path,
+                               stage: dict, current_hash: str) -> bool:
+    """Finish or safely roll back a staged in-place append after interruption."""
+    if current_hash == stage["target_hash"]:
+        _finish(database, reference_id, stage)
+        return True
+    if current_hash == stage["source_hash"]:
+        with database._connect() as connection:
+            connection.execute("UPDATE pdf_sync_documents SET staged_json = NULL WHERE reference_id = ?",
+                               (reference_id,))
+        return True
+
+    try:
+        source_size = stage["source_size"]
+        target_size = stage["target_size"]
+        delta = _journaled_delta(stage)
+        current = path.stat()
+        if (_identity(current) != tuple(stage["source_identity"])
+                or not source_size <= current.st_size < target_size
+                or _hash_prefix(path, source_size) != stage["source_hash"]):
+            return False
+        with path.open("rb") as stream:
+            stream.seek(source_size)
+            suffix = stream.read()
+        if suffix != delta[:len(suffix)]:
+            return False
+        # Only remove a byte-for-byte prefix of our own unfinished append.
+        with path.open("r+b") as stream:
+            stream.truncate(source_size)
+            stream.flush()
+            os.fsync(stream.fileno())
+        with database._connect() as connection:
+            connection.execute("UPDATE pdf_sync_documents SET staged_json = NULL WHERE reference_id = ?",
+                               (reference_id,))
+        return True
+    except (OSError, KeyError, TypeError, ValueError, SyncError):
+        return False
 
 
 @contextmanager
@@ -426,33 +543,47 @@ def _state(database: LibraryDatabase, reference_id: int) -> dict:
 
 
 def sync_reference(database: LibraryDatabase, reference_id: int, password: str | None = None,
-                   resolution: str | None = None, signed_approval: str | None = None) -> dict:
-    """Reconcile and atomically save one original PDF. Pending revisions survive failures."""
+                   resolution: str | None = None) -> dict:
+    """Reconcile and save annotations to one original PDF. Pending revisions survive failures."""
     reference = database.get_reference(reference_id)
     if not reference or not reference.path.is_file():
         raise SyncError("The original PDF is missing or inaccessible. Relink it in the library.")
     with _document_lock(database, reference.path):
-        return _sync_reference(database, reference_id, reference.path, password, resolution, signed_approval)
+        return _sync_reference(database, reference_id, reference.path, password, resolution)
 
 
 def _sync_reference(database: LibraryDatabase, reference_id: int, path: Path,
-                    password: str | None, resolution: str | None, signed_approval: str | None) -> dict:
+                    password: str | None, resolution: str | None) -> dict:
+    source_stat = path.stat()
     source_hash = file_hash(path)
+    after_hash_stat = path.stat()
+    if (_identity(source_stat) != _identity(after_hash_stat)
+            or source_stat.st_size != after_hash_stat.st_size
+            or source_stat.st_mtime_ns != after_hash_stat.st_mtime_ns):
+        raise SyncConflict("The PDF changed while it was being read. Retry the annotation save.")
     state = _state(database, reference_id)
     if state["staged_json"]:
         stage = json.loads(state["staged_json"])
-        if source_hash == stage["target_hash"]:
-            _finish(database, reference_id, stage)
-        elif source_hash == stage["source_hash"]:
-            with database._connect() as connection:
-                connection.execute("UPDATE pdf_sync_documents SET staged_json = NULL WHERE reference_id = ?",
-                                   (reference_id,))
-        elif resolution:
-            with database._connect() as connection:
-                connection.execute("UPDATE pdf_sync_documents SET staged_json = NULL WHERE reference_id = ?",
-                                   (reference_id,))
+        if stage.get("mode") == "incremental":
+            if not _recover_incremental_stage(database, reference_id, path, stage, source_hash):
+                raise SyncConflict("An interrupted incremental PDF save could not be recovered safely. "
+                                   "No further changes were made to the PDF; local annotations remain pending.")
+            source_stat = path.stat()
+            source_hash = file_hash(path)
+            after_hash_stat = path.stat()
+            if (_identity(source_stat) != _identity(after_hash_stat)
+                    or source_stat.st_size != after_hash_stat.st_size
+                    or source_stat.st_mtime_ns != after_hash_stat.st_mtime_ns):
+                raise SyncConflict("The PDF changed while recovering an interrupted save. Retry.")
         else:
-            raise SyncConflict("The PDF changed during an interrupted save. Choose which version to keep.")
+            if source_hash == stage["target_hash"]:
+                _finish(database, reference_id, stage)
+            elif source_hash == stage["source_hash"] or resolution:
+                with database._connect() as connection:
+                    connection.execute("UPDATE pdf_sync_documents SET staged_json = NULL WHERE reference_id = ?",
+                                       (reference_id,))
+            else:
+                raise SyncConflict("The PDF changed during an interrupted save. Choose which version to keep.")
         state = _state(database, reference_id)
 
     links = _links(database, reference_id)
@@ -510,11 +641,6 @@ def _sync_reference(database: LibraryDatabase, reference_id: int, path: Path,
         raise SyncError("The original PDF or its folder is read-only. Check its permissions and retry.")
     with _open(path, password) as document:
         page_count = document.page_count
-        signed = has_populated_signature(document)
-        if signed and signed_approval != source_hash:
-            raise SignedPdfError(source_hash)
-        if signed and not document.can_save_incrementally():
-            raise SyncError("This signed PDF cannot be updated incrementally. Its original file was not changed.")
     annotations = {item.id: item for item in database.list_annotations(reference_id)}
     entries = []
     descriptor, temp_name = tempfile.mkstemp(prefix=".reference-hub-", suffix=".pdf", dir=path.parent)
@@ -525,14 +651,13 @@ def _sync_reference(database: LibraryDatabase, reference_id: int, path: Path,
         shutil.copy2(path, temporary)
         if file_hash(temporary) != source_hash:
             raise SyncConflict("The PDF changed while preparing the save. Retry.")
+        incremental = False
         with _open(temporary, password) as document:
             if document.metadata.get("encryption"):
                 authentication = document.authenticate(password or "")
                 if not authentication & 4 and not document.permissions & fitz.PDF_PERM_ANNOTATE:
                     raise SyncError("This PDF does not permit annotations with the supplied password. "
                                     "Open it with the owner password to save changes.")
-            if signed and not document.can_save_incrementally():
-                raise SyncError("This signed PDF cannot be updated incrementally. Its original file was not changed.")
             for link in pending:
                 native_id = link["native_id"]
                 old_page = records.get(native_id, {}).get("page_number", link["page_number"])
@@ -548,6 +673,7 @@ def _sync_reference(database: LibraryDatabase, reference_id: int, path: Path,
                 entries.append({"id": native_id, "revision": link["revision"]})
             if document.can_save_incrementally():
                 document.saveIncr()
+                incremental = True
             else:
                 descriptor, other_name = tempfile.mkstemp(prefix=".reference-hub-rewrite-", suffix=".pdf", dir=path.parent)
                 os.close(descriptor)
@@ -576,13 +702,33 @@ def _sync_reference(database: LibraryDatabase, reference_id: int, path: Path,
                     raise SyncError("The temporary PDF failed annotation validation. The original was not changed.")
         for entry in entries:
             entry["signature"] = signatures.get(entry["id"], (None, None))[1]
-        stage = {"source_hash": source_hash, "target_hash": file_hash(temporary), "entries": entries}
+        target_hash = file_hash(temporary)
+        stage = {"source_hash": source_hash, "target_hash": target_hash, "entries": entries}
+        if incremental:
+            delta = _incremental_delta(temporary, source_stat.st_size, source_hash, target_hash)
+            stage.update({
+                "mode": "incremental",
+                "source_size": source_stat.st_size,
+                "target_size": temporary.stat().st_size,
+                "source_identity": list(_identity(source_stat)),
+                "incremental_delta": base64.b64encode(delta).decode("ascii"),
+                "delta_hash": hashlib.sha256(delta).hexdigest(),
+            })
+        else:
+            stage["mode"] = "replace"
         with database._connect() as connection:
             connection.execute("UPDATE pdf_sync_documents SET staged_json = ? WHERE reference_id = ?",
                                (_json(stage), reference_id))
-        if file_hash(path) != source_hash:
-            raise SyncConflict("The PDF changed before replacement. Your edits remain in the library.")
-        os.replace(temporary, path)
+        latest_stat = path.stat()
+        if (_identity(latest_stat) != _identity(source_stat)
+                or latest_stat.st_size != source_stat.st_size
+                or file_hash(path) != source_hash):
+            raise SyncConflict("The PDF changed before saving. Your edits remain pending.")
+        if incremental:
+            _append_incremental_update(path, temporary, stage)
+        else:
+            # Use the validated rewrite only when this PDF cannot accept an incremental revision.
+            os.replace(temporary, path)
         if os.name != "nt":
             try:
                 directory = os.open(path.parent, os.O_RDONLY)
@@ -593,7 +739,8 @@ def _sync_reference(database: LibraryDatabase, reference_id: int, path: Path,
             except OSError:
                 pass
         _finish(database, reference_id, stage)
-        return {"written": True, "file_hash": stage["target_hash"]}
+        return {"written": True, "file_hash": stage["target_hash"],
+                "method": "incremental" if incremental else "full-rewrite"}
     finally:
         temporary.unlink(missing_ok=True)
         if rewrite is not None:
