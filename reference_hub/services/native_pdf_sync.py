@@ -307,28 +307,6 @@ def _delete_native(document, page_number: int, native_id: str) -> None:
             return
 
 
-def _backup(path: Path, digest: str) -> Path:
-    backup = path.with_name(f"{path.name}.reference-hub-{digest[:16]}.bak")
-    if backup.exists():
-        if file_hash(backup) != digest:
-            raise SyncError(f"The existing backup does not match the PDF: {backup}")
-        return backup
-    created = False
-    try:
-        with path.open("rb") as source, backup.open("xb") as target:
-            created = True
-            shutil.copyfileobj(source, target, 1024 * 1024)
-            target.flush()
-            os.fsync(target.fileno())
-        if file_hash(backup) != digest:
-            raise SyncConflict("The PDF changed while its backup was being created.")
-    except Exception:
-        if created:
-            backup.unlink(missing_ok=True)
-        raise
-    return backup
-
-
 def _finish(database: LibraryDatabase, reference_id: int, stage: dict) -> None:
     with database._connect() as connection:
         for entry in stage["entries"]:
@@ -525,24 +503,18 @@ def _sync_reference(database: LibraryDatabase, reference_id: int, path: Path,
         with database._connect() as connection:
             connection.execute("UPDATE pdf_sync_documents SET file_hash = ? WHERE reference_id = ?",
                                (source_hash, reference_id))
-        return {"written": False, "backup": state["backup_path"]}
+        return {"written": False}
 
     mode = path.stat().st_mode
     if not mode & 0o222 or not os.access(path, os.W_OK) or not os.access(path.parent, os.W_OK):
         raise SyncError("The original PDF or its folder is read-only. Check its permissions and retry.")
     with _open(path, password) as document:
+        page_count = document.page_count
         signed = has_populated_signature(document)
         if signed and signed_approval != source_hash:
             raise SignedPdfError(source_hash)
         if signed and not document.can_save_incrementally():
             raise SyncError("This signed PDF cannot be updated incrementally. Its original file was not changed.")
-    # A backup is also made for an explicitly chosen overwrite of external edits.
-    backup = _backup(path, source_hash) if not state["backup_path"] or resolution == "hub" else Path(state["backup_path"])
-    if not backup.is_file():
-        backup = _backup(path, source_hash)
-    with database._connect() as connection:
-        connection.execute("UPDATE pdf_sync_documents SET backup_path = ? WHERE reference_id = ?",
-                           (str(backup), reference_id))
     annotations = {item.id: item for item in database.list_annotations(reference_id)}
     entries = []
     descriptor, temp_name = tempfile.mkstemp(prefix=".reference-hub-", suffix=".pdf", dir=path.parent)
@@ -588,7 +560,20 @@ def _sync_reference(database: LibraryDatabase, reference_id: int, path: Path,
         with temporary.open("r+b") as stream:
             os.fsync(stream.fileno())
         with _open(temporary, password) as document:
-            signatures = _scan(document, {link["page_number"] - 1 for link in pending})
+            if document.is_repaired:
+                raise SyncError("The temporary PDF required repair. The original was not changed.")
+            if document.page_count != page_count:
+                raise SyncError("The temporary PDF has an unexpected page count. The original was not changed.")
+            touched_pages = {link["page_number"] - 1 for link in pending}
+            touched_pages.update(records[link["native_id"]]["page_number"] - 1
+                                 for link in pending if link["native_id"] in records)
+            signatures = _scan(document, touched_pages)
+            for link in pending:
+                annotation = annotations.get(link["annotation_id"])
+                found = signatures.get(link["native_id"])
+                if (annotation is None and found is not None or
+                        annotation is not None and (found is None or found[0] != annotation.page_number)):
+                    raise SyncError("The temporary PDF failed annotation validation. The original was not changed.")
         for entry in entries:
             entry["signature"] = signatures.get(entry["id"], (None, None))[1]
         stage = {"source_hash": source_hash, "target_hash": file_hash(temporary), "entries": entries}
@@ -608,7 +593,7 @@ def _sync_reference(database: LibraryDatabase, reference_id: int, path: Path,
             except OSError:
                 pass
         _finish(database, reference_id, stage)
-        return {"written": True, "backup": str(backup), "file_hash": stage["target_hash"]}
+        return {"written": True, "file_hash": stage["target_hash"]}
     finally:
         temporary.unlink(missing_ok=True)
         if rewrite is not None:

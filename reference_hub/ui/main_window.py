@@ -2124,7 +2124,7 @@ class MainWindow(QMainWindow):
         dialog.setWindowTitle("Resolve PDF save conflict")
         dialog.setText(error[0])
         dialog.setInformativeText(
-            "Choose the version to keep. Keeping the library version backs up the current PDF first. "
+            "Choose the version to keep. Keeping the library version replaces conflicting PDF annotations. "
             "Keeping the PDF version backs up the library before discarding pending edits."
         )
         hub = dialog.addButton("Keep library changes", QMessageBox.ButtonRole.AcceptRole)

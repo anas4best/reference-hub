@@ -38,7 +38,7 @@ def owned(source):
                 if annot.info.get("id", "").startswith(sync.PREFIX)]
 
 
-def test_native_annotations_round_trip_and_backup(library):
+def test_native_annotations_round_trip_without_backups(library):
     db, ref, source = library
     original = source.read_bytes()
     rect = [(35, 55, 95, 73), (100, 55, 150, 73)]
@@ -52,7 +52,7 @@ def test_native_annotations_round_trip_and_backup(library):
             [(20, 30), (35, 45), (60, 32)] if kind == "pen" else None,
         )
     result = sync.sync_reference(db, ref)
-    assert result["written"] and Path(result["backup"]).read_bytes() == original
+    assert result["written"] and source.read_bytes() != original
     assert not sync.has_pending(db, ref)
     native = owned(source)
     assert len(native) == 8
@@ -70,7 +70,8 @@ def test_native_annotations_round_trip_and_backup(library):
     assert sync.sync_reference(db, ref)["written"]
     assert len(owned(source)) == 7
     assert any(item[2]["content"] == "Edited note" for item in owned(source))
-    assert Path(result["backup"]).read_bytes() == original
+    assert not list(source.parent.glob("*.bak"))
+    assert not list(source.parent.glob(".reference-hub-*.pdf"))
 
 
 def test_transfer_import_and_external_edit(library, tmp_path):
@@ -254,7 +255,7 @@ def test_empty_signature_field_allows_automatic_save(tmp_path):
     item = db.add_annotation(ref, 1, "highlight", "State", "State", "yellow", [(40, 55, 65, 73)])
     result = sync.sync_reference(db, ref)
     assert result["written"] and source.read_bytes().startswith(original)
-    assert Path(result["backup"]).read_bytes() == original
+    assert not list(source.parent.glob("*.bak"))
     db.update_annotation(ref, item, color="green")
     sync.sync_reference(db, ref)
     assert len(owned(source)) == 1
@@ -304,7 +305,7 @@ def test_signed_pdf_requires_exact_revision_approval(tmp_path):
         sync.sync_reference(db, ref, signed_approval="not-this-revision")
     result = sync.sync_reference(db, ref, signed_approval=denied.value.source_hash)
     assert result["written"] and source.read_bytes().startswith(original)
-    assert Path(result["backup"]).read_bytes() == original
+    assert not list(source.parent.glob("*.bak"))
     assert len(owned(source)) == 1 and not sync.has_pending(db, ref)
 
 
@@ -415,6 +416,24 @@ def test_failed_replace_and_conflict_recovery(library, monkeypatch):
     assert source.read_bytes() == external and sync.has_pending(db, ref)
     assert sync.sync_reference(db, ref, resolution="hub")["written"]
     assert not sync.has_pending(db, ref)
+
+
+def test_validation_failure_preserves_original_and_existing_backups(library, monkeypatch):
+    db, ref, source = library
+    original = source.read_bytes()
+    existing = source.with_name(source.name + ".reference-hub-old.bak")
+    existing.write_bytes(b"Existing backup")
+    db.add_annotation(ref, 1, "highlight", "State", "State", "yellow", [(35, 55, 65, 73)])
+    with monkeypatch.context() as patch:
+        patch.setattr(sync, "_scan", lambda *args: {})
+        with pytest.raises(sync.SyncError, match="annotation validation"):
+            sync.sync_reference(db, ref)
+    assert source.read_bytes() == original and sync.has_pending(db, ref)
+    assert existing.read_bytes() == b"Existing backup"
+    assert not list(source.parent.glob(".reference-hub-*.pdf"))
+    assert sync.sync_reference(db, ref)["written"]
+    assert existing.read_bytes() == b"Existing backup"
+    assert list(source.parent.glob("*.bak")) == [existing]
 
 
 def test_readonly_and_pdf_resolution_preserve_pending_backup(library):
