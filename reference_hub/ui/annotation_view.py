@@ -43,6 +43,7 @@ class AnnotationPageLabel(QLabel):
         self._annotations: list[object] = []
         self._visible_highlights: list = []
         self._display_size: QSize | None = None
+        self._page_rotation = 0
         self._detail_tiles: OrderedDict[tuple[int, int, int, int], QPixmap] = OrderedDict()
         self._search_matches: list = []
         self._active_search_match: int | None = None
@@ -82,18 +83,34 @@ class AnnotationPageLabel(QLabel):
         self._detail_tiles.clear()
         self.update()
 
-    def page_display_size(self) -> QSize:
+    def set_page_rotation(self, rotation: int) -> None:
+        """Rotate the reader view clockwise without changing stored PDF coordinates."""
+        normalized = int(rotation) % 360
+        if normalized not in {0, 90, 180, 270}:
+            raise ValueError("Page rotation must be a multiple of 90 degrees.")
+        if normalized != self._page_rotation:
+            self._page_rotation = normalized
+            self.update()
+
+    def base_display_size(self) -> QSize:
+        """Page raster size before applying the reader-only rotation."""
         if self._display_size:
             return self._display_size
         pixmap = self.pixmap()
         return pixmap.size() if pixmap else QSize()
+
+    def page_display_size(self) -> QSize:
+        size = self.base_display_size()
+        if self._page_rotation in {90, 270} and not size.isEmpty():
+            return QSize(size.height(), size.width())
+        return size
 
     def set_detail_tile(self, rect: tuple[int, int, int, int], image: QImage) -> None:
         self._detail_tiles[rect] = QPixmap.fromImage(image)
         self._detail_tiles.move_to_end(rect)
         while len(self._detail_tiles) > 48:
             self._detail_tiles.popitem(last=False)
-        self.update(*rect)
+        self.update(self._base_display_rect_to_widget(QRectF(*rect)).toAlignedRect())
 
     def set_annotations(self, annotations: Iterable[object]) -> None:
         self._annotations = list(annotations)
@@ -265,18 +282,26 @@ class AnnotationPageLabel(QLabel):
         event.accept()
 
     def paintEvent(self, event) -> None:  # noqa: N802 - Qt override
-        if self._display_size and self.pixmap() and not self.pixmap().isNull():
+        base = self.pixmap()
+        base_size = self.base_display_size()
+        if (base and not base.isNull() and base_size.width() > 0 and base_size.height() > 0
+                and (self._display_size or self._page_rotation)):
             painter = QPainter(self)
             painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
-            target = QRectF(event.rect().intersected(self.rect()))
-            base = self.pixmap()
-            sx, sy = base.width() / self._display_size.width(), base.height() / self._display_size.height()
-            source = QRectF(target.x() * sx, target.y() * sy, target.width() * sx, target.height() * sy)
-            painter.drawPixmap(target, base, source)
+            if self._page_rotation == 90:
+                painter.translate(base_size.height(), 0)
+                painter.rotate(90)
+            elif self._page_rotation == 180:
+                painter.translate(base_size.width(), base_size.height())
+                painter.rotate(180)
+            elif self._page_rotation == 270:
+                painter.translate(0, base_size.width())
+                painter.rotate(270)
+            painter.drawPixmap(QRectF(0, 0, base_size.width(), base_size.height()), base,
+                               QRectF(base.rect()))
             for rect, tile in self._detail_tiles.items():
-                tile_rect = QRectF(*rect)
-                if tile_rect.intersects(target):
-                    painter.drawPixmap(tile_rect, tile, QRectF(tile.rect()))
+                x, y, width, height = rect
+                painter.drawPixmap(QRectF(x, y, width, height), tile, QRectF(tile.rect()))
             painter.end()
         else:
             super().paintEvent(event)
@@ -365,43 +390,103 @@ class AnnotationPageLabel(QLabel):
         painter.end()
 
     def _page_rect_to_widget(self, rect: tuple[float, float, float, float]) -> QRectF:
-        size = self.page_display_size()
-        if size.isEmpty() or not self.has_page_geometry:
+        base_size = self.base_display_size()
+        if base_size.isEmpty() or not self.has_page_geometry:
             return QRectF()
-        sx = size.width() / self._page_width
-        sy = size.height() / self._page_height
+        sx = base_size.width() / self._page_width
+        sy = base_size.height() / self._page_height
         x0, y0, x1, y1 = rect
-        return QRectF(x0 * sx, y0 * sy, (x1 - x0) * sx, (y1 - y0) * sy)
+        return self._base_display_rect_to_widget(
+            QRectF(x0 * sx, y0 * sy, (x1 - x0) * sx, (y1 - y0) * sy)
+        )
+
+    def _base_display_rect_to_widget(self, rect: QRectF) -> QRectF:
+        corners = [
+            self._base_display_point_to_widget(rect.left(), rect.top()),
+            self._base_display_point_to_widget(rect.right(), rect.top()),
+            self._base_display_point_to_widget(rect.left(), rect.bottom()),
+            self._base_display_point_to_widget(rect.right(), rect.bottom()),
+        ]
+        xs = [point.x() for point in corners]
+        ys = [point.y() for point in corners]
+        return QRectF(min(xs), min(ys), max(xs) - min(xs), max(ys) - min(ys))
 
     def _pixel_rect_to_page(self, rect: QRectF) -> tuple[float, float, float, float]:
         size = self.page_display_size()
         if size.isEmpty() or not self.has_page_geometry:
             return (0.0, 0.0, 0.0, 0.0)
-        sx = self._page_width / size.width()
-        sy = self._page_height / size.height()
-        left = max(0.0, min(self._page_width, rect.left() * sx))
-        top = max(0.0, min(self._page_height, rect.top() * sy))
-        right = max(0.0, min(self._page_width, rect.right() * sx))
-        bottom = max(0.0, min(self._page_height, rect.bottom() * sy))
-        return (min(left, right), min(top, bottom), max(left, right), max(top, bottom))
+        points = [
+            self._pixel_point_to_page(QPointF(rect.left(), rect.top())),
+            self._pixel_point_to_page(QPointF(rect.right(), rect.top())),
+            self._pixel_point_to_page(QPointF(rect.left(), rect.bottom())),
+            self._pixel_point_to_page(QPointF(rect.right(), rect.bottom())),
+        ]
+        xs = [point[0] for point in points]
+        ys = [point[1] for point in points]
+        return (min(xs), min(ys), max(xs), max(ys))
 
     def _pixel_point_to_page(self, point: QPointF) -> tuple[float, float]:
         size = self.page_display_size()
-        if size.isEmpty() or not self.has_page_geometry:
+        base_size = self.base_display_size()
+        if size.isEmpty() or base_size.isEmpty() or not self.has_page_geometry:
             return (0.0, 0.0)
-        x = max(0.0, min(self._page_width, point.x() * self._page_width / size.width()))
-        y = max(0.0, min(self._page_height, point.y() * self._page_height / size.height()))
+        view_x, view_y = point.x(), point.y()
+        if self._page_rotation == 90:
+            base_x, base_y = view_y, base_size.height() - view_x
+        elif self._page_rotation == 180:
+            base_x, base_y = base_size.width() - view_x, base_size.height() - view_y
+        elif self._page_rotation == 270:
+            base_x, base_y = base_size.width() - view_y, view_x
+        else:
+            base_x, base_y = view_x, view_y
+        x = max(0.0, min(self._page_width, base_x * self._page_width / base_size.width()))
+        y = max(0.0, min(self._page_height, base_y * self._page_height / base_size.height()))
         return (x, y)
 
     def _page_point_to_widget(self, point: tuple[float, float]) -> QPointF:
-        size = self.page_display_size()
-        if size.isEmpty() or not self.has_page_geometry:
+        base_size = self.base_display_size()
+        if base_size.isEmpty() or not self.has_page_geometry:
             return QPointF()
-        return QPointF(point[0] * size.width() / self._page_width,
-                       point[1] * size.height() / self._page_height)
+        return self._base_display_point_to_widget(
+            point[0] * base_size.width() / self._page_width,
+            point[1] * base_size.height() / self._page_height,
+        )
+
+    def _base_display_point_to_widget(self, x: float, y: float) -> QPointF:
+        size = self.base_display_size()
+        if self._page_rotation == 90:
+            return QPointF(size.height() - y, x)
+        if self._page_rotation == 180:
+            return QPointF(size.width() - x, size.height() - y)
+        if self._page_rotation == 270:
+            return QPointF(y, size.width() - x)
+        return QPointF(x, y)
+
+    def widget_rect_to_base_display(self, rect: QRectF) -> QRectF:
+        """Convert a visible widget rectangle to the unrotated raster coordinate space."""
+        size = self.base_display_size()
+        if size.isEmpty():
+            return QRectF()
+
+        def inverse(x: float, y: float) -> QPointF:
+            if self._page_rotation == 90:
+                return QPointF(y, size.height() - x)
+            if self._page_rotation == 180:
+                return QPointF(size.width() - x, size.height() - y)
+            if self._page_rotation == 270:
+                return QPointF(size.width() - y, x)
+            return QPointF(x, y)
+
+        corners = [
+            inverse(rect.left(), rect.top()), inverse(rect.right(), rect.top()),
+            inverse(rect.left(), rect.bottom()), inverse(rect.right(), rect.bottom()),
+        ]
+        xs = [point.x() for point in corners]
+        ys = [point.y() for point in corners]
+        return QRectF(min(xs), min(ys), max(xs) - min(xs), max(ys) - min(ys))
 
     def _page_scale(self) -> float:
-        size = self.page_display_size()
+        size = self.base_display_size()
         if size.isEmpty() or not self.has_page_geometry:
             return 1.0
         return (size.width() / self._page_width + size.height() / self._page_height) / 2

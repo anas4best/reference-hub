@@ -47,6 +47,32 @@ def test_progress_is_independent_and_survives_database_reopen(tmp_path: Path) ->
     assert reopened.get_reference(second).last_page == 20
 
 
+def test_page_rotations_persist_per_reference_and_page(tmp_path: Path) -> None:
+    database_path = tmp_path / "library.sqlite3"
+    database = LibraryDatabase(database_path)
+    category_id = database.categories()[0]["id"]
+    first = database.add_reference("First", write_pdf(tmp_path / "first.pdf"), category_id)
+    second = database.add_reference("Second", write_pdf(tmp_path / "second.pdf"), category_id)
+
+    assert database.page_rotation(first, 1) == 0
+    assert database.save_page_rotation(first, 1, 90) == 90
+    assert database.save_page_rotation(first, 2, 180) == 180
+    assert database.save_page_rotation(second, 1, 270) == 270
+
+    reopened = LibraryDatabase(database_path)
+    assert reopened.page_rotation(first, 1) == 90
+    assert reopened.page_rotation(first, 2) == 180
+    assert reopened.page_rotation(second, 1) == 270
+    assert reopened.save_page_rotation(first, 1, -90) == 270
+    assert reopened.page_rotation(first, 1) == 270
+    assert reopened.save_page_rotation(first, 1, 360) == 0
+    assert reopened.page_rotation(first, 1) == 0
+    assert reopened.page_rotation(first, 2) == 180
+
+    reopened.remove_reference(first)
+    assert reopened.page_rotation(second, 1) == 270
+
+
 def test_duplicate_pdf_path_is_rejected_without_creating_another_entry(tmp_path: Path) -> None:
     database = LibraryDatabase(tmp_path / "library.sqlite3")
     category_id = database.categories()[0]["id"]

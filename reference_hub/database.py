@@ -131,6 +131,12 @@ class LibraryDatabase:
                     created_at TEXT NOT NULL,
                     PRIMARY KEY(reference_id, page_number)
                 );
+                CREATE TABLE IF NOT EXISTS page_rotations (
+                    reference_id INTEGER NOT NULL REFERENCES library_references(id) ON DELETE CASCADE,
+                    page_number INTEGER NOT NULL CHECK(page_number >= 1),
+                    rotation INTEGER NOT NULL CHECK(rotation IN (90, 180, 270)),
+                    PRIMARY KEY(reference_id, page_number)
+                );
                 CREATE TABLE IF NOT EXISTS reading_sessions (
                     id INTEGER PRIMARY KEY,
                     reference_id INTEGER NOT NULL REFERENCES library_references(id) ON DELETE CASCADE,
@@ -489,6 +495,38 @@ class LibraryDatabase:
     def remove_bookmark(self, reference_id: int, page: int) -> None:
         with self._connect() as connection:
             connection.execute("DELETE FROM bookmarks WHERE reference_id = ? AND page_number = ?", (reference_id, page))
+
+    def page_rotation(self, reference_id: int, page: int) -> int:
+        """Return the saved reader-only clockwise rotation for a PDF page."""
+        if page < 1:
+            raise ValueError("PDF page numbers start at 1.")
+        with self._connect() as connection:
+            row = connection.execute(
+                "SELECT rotation FROM page_rotations WHERE reference_id = ? AND page_number = ?",
+                (reference_id, page),
+            ).fetchone()
+        return int(row["rotation"]) if row else 0
+
+    def save_page_rotation(self, reference_id: int, page: int, rotation: int) -> int:
+        """Save a page orientation preference; zero degrees removes the preference."""
+        if page < 1:
+            raise ValueError("PDF page numbers start at 1.")
+        normalized = int(rotation) % 360
+        if normalized not in {0, 90, 180, 270}:
+            raise ValueError("Page rotation must be a multiple of 90 degrees.")
+        with self._connect() as connection:
+            if normalized == 0:
+                connection.execute(
+                    "DELETE FROM page_rotations WHERE reference_id = ? AND page_number = ?",
+                    (reference_id, page),
+                )
+            else:
+                connection.execute(
+                    """INSERT INTO page_rotations(reference_id, page_number, rotation) VALUES (?, ?, ?)
+                       ON CONFLICT(reference_id, page_number) DO UPDATE SET rotation = excluded.rotation""",
+                    (reference_id, page, normalized),
+                )
+        return normalized
 
     @staticmethod
     def _positions_json(

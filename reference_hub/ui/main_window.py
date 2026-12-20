@@ -7,7 +7,7 @@ from dataclasses import replace
 import math
 from pathlib import Path
 from threading import Event
-from PySide6.QtCore import QByteArray, QObject, QEvent, QPoint, QPointF, QRect, QRunnable, QSize, QThreadPool, QTimer, Qt, Signal
+from PySide6.QtCore import QByteArray, QObject, QEvent, QPoint, QPointF, QRect, QRectF, QRunnable, QSize, QThreadPool, QTimer, Qt, Signal
 from PySide6.QtGui import QIcon, QImage, QKeySequence, QPixmap, QShortcut, QWheelEvent
 from PySide6.QtWidgets import (
     QAbstractSpinBox,
@@ -90,6 +90,8 @@ def svg_icon(name: str, color: str = "#a9b5c8", size: int = 20) -> QIcon:
         "undo": "M9 14 4 9l5-5 M4 9h9a7 7 0 1 1 0 14h-2",
         "redo": "m15 14 5-5-5-5 M20 9h-9a7 7 0 1 0 0 14h2",
         "reset_zoom": "M4 4v6h6 M4.8 10A8 8 0 1 1 4 14",
+        "rotate_left": "M3 10V4m0 0h6M3.5 8.5A9 9 0 1 1 3 13",
+        "rotate_right": "M21 10V4m0 0h-6m5.5 4.5A9 9 0 1 0 21 13",
         "analytics": "M4 20h16 M7 16v-5 M12 16V5 M17 16V8",
     }
     path = paths.get(name, paths["library"])
@@ -639,6 +641,8 @@ class MainWindow(QMainWindow):
         self._selected_rects: list[tuple[float, float, float, float]] = []
         self._pending_area_note = ""
         self._fullscreen_control: QWidget | None = None
+        self._page_rotation_buttons: dict[str, QToolButton] = {}
+        self._fullscreen_rotation_buttons: dict[str, QToolButton] = {}
         self._fullscreen_active = False
         self._fullscreen_was_maximized = False
         self._render_pool = QThreadPool(self)
@@ -1456,6 +1460,17 @@ class MainWindow(QMainWindow):
         total = QLabel(f"of {self.page_total:,}")
         total.setProperty("role", "muted")
         tools.addWidget(total)
+        rotate_left = QToolButton()
+        rotate_left.setIcon(svg_icon("rotate_left", "#d5deed"))
+        rotate_left.setToolTip("Rotate current page 90° counterclockwise")
+        rotate_left.clicked.connect(lambda: self._rotate_current_page(-90))
+        tools.addWidget(rotate_left)
+        rotate_right = QToolButton()
+        rotate_right.setIcon(svg_icon("rotate_right", "#d5deed"))
+        rotate_right.setToolTip("Rotate current page 90° clockwise")
+        rotate_right.clicked.connect(lambda: self._rotate_current_page(90))
+        tools.addWidget(rotate_right)
+        self._page_rotation_buttons = {"left": rotate_left, "right": rotate_right}
         divider = QFrame()
         divider.setFrameShape(QFrame.Shape.VLine)
         divider.setStyleSheet("color:#2b394e;max-height:20px;")
@@ -1558,6 +1573,17 @@ class MainWindow(QMainWindow):
         self._notes_full_toggle.toggled.connect(self._toggle_notes)
         fullscreen_layout.addWidget(self._notes_full_toggle)
         fullscreen_layout.addStretch(1)
+        rotate_left_full = QToolButton()
+        rotate_left_full.setIcon(svg_icon("rotate_left", "#d5deed", 17))
+        rotate_left_full.setToolTip("Rotate current page 90° counterclockwise")
+        rotate_left_full.clicked.connect(lambda: self._rotate_current_page(-90))
+        fullscreen_layout.addWidget(rotate_left_full)
+        rotate_right_full = QToolButton()
+        rotate_right_full.setIcon(svg_icon("rotate_right", "#d5deed", 17))
+        rotate_right_full.setToolTip("Rotate current page 90° clockwise")
+        rotate_right_full.clicked.connect(lambda: self._rotate_current_page(90))
+        fullscreen_layout.addWidget(rotate_right_full)
+        self._fullscreen_rotation_buttons = {"left": rotate_left_full, "right": rotate_right_full}
         exit_fullscreen = QPushButton("Exit Full Screen  ·  Esc")
         exit_fullscreen.setObjectName("quietButton")
         exit_fullscreen.clicked.connect(self._exit_fullscreen)
@@ -2682,6 +2708,13 @@ class MainWindow(QMainWindow):
             return
         self._reader_image.setStyleSheet("background:#ffffff;border:0;")
         self._reader_image.setPixmap(pixmap)
+        page_rotation = 0
+        if self.active_reference:
+            try:
+                page_rotation = self.database.page_rotation(self.active_reference.id, page)
+            except Exception as rotation_error:
+                self.statusBar().showMessage(f"Page rotation couldn't be loaded: {rotation_error}", 6000)
+        self._reader_image.set_page_rotation(page_rotation)
         display_size = None
         if zoom > DETAIL_ZOOM_THRESHOLD:
             width = geometry.width if isinstance(geometry, PageTextGeometry) else pixmap.width()
@@ -2700,7 +2733,7 @@ class MainWindow(QMainWindow):
             display_size = QSize(display_width, display_height)
         self._reader_image.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, False)
         self._reader_image.set_display_size(display_size)
-        self._reader_image.setFixedSize(display_size or pixmap.size())
+        self._reader_image.setFixedSize(self._reader_image.page_display_size())
         self._displayed_zoom, self._displayed_page = zoom, page
         self._reader_image.set_page_geometry(
             geometry if isinstance(geometry, PageTextGeometry) else None
@@ -2800,10 +2833,15 @@ class MainWindow(QMainWindow):
         visible = QRect(label.mapFrom(viewport, QPoint(0, 0)), viewport.size()).intersected(label.rect())
         if visible.isEmpty():
             return
-        size = label.page_display_size()
+        size = label.base_display_size()
+        visible = label.widget_rect_to_base_display(QRectF(visible)).intersected(
+            QRectF(0, 0, size.width(), size.height())
+        )
         rectangles = []
-        for y in range(visible.top() // DETAIL_TILE_SIZE * DETAIL_TILE_SIZE, visible.bottom() + 1, DETAIL_TILE_SIZE):
-            for x in range(visible.left() // DETAIL_TILE_SIZE * DETAIL_TILE_SIZE, visible.right() + 1, DETAIL_TILE_SIZE):
+        for y in range(int(visible.top()) // DETAIL_TILE_SIZE * DETAIL_TILE_SIZE,
+                       int(visible.bottom()) + 1, DETAIL_TILE_SIZE):
+            for x in range(int(visible.left()) // DETAIL_TILE_SIZE * DETAIL_TILE_SIZE,
+                           int(visible.right()) + 1, DETAIL_TILE_SIZE):
                 rect = (x, y, min(DETAIL_TILE_SIZE, size.width() - x), min(DETAIL_TILE_SIZE, size.height() - y))
                 if rect not in label._detail_tiles:
                     rectangles.append(rect)
@@ -3012,6 +3050,32 @@ class MainWindow(QMainWindow):
         page = max(1, min(self.page_total, self.active_page + delta))
         if page != self.active_page:
             self._set_page(page)
+
+    def _rotate_current_page(self, delta: int) -> None:
+        if (self.current_page != "reader" or not self.active_reference
+                or not self._reader_image or delta not in {-90, 90}):
+            return
+        try:
+            current = self.database.page_rotation(self.active_reference.id, self.active_page)
+            rotation = self.database.save_page_rotation(
+                self.active_reference.id, self.active_page, current + delta
+            )
+        except Exception as error:
+            self.statusBar().showMessage(f"Page rotation couldn't be saved: {error}", 7000)
+            return
+
+        # Keep the point at the viewport centre anchored while the page's aspect
+        # ratio changes. Reuse the cached raster and annotation coordinates.
+        if self._displayed_page == self.active_page:
+            self._capture_zoom_anchor()
+            self._reader_image.set_page_rotation(rotation)
+            self._reader_image.setFixedSize(self._reader_image.page_display_size())
+            page_host = self._reader_area.widget() if self._reader_area else None
+            if page_host:
+                page_host.adjustSize()
+            if self._reader_area:
+                self._reader_area.updateGeometry()
+            QTimer.singleShot(0, lambda: self._restore_zoom_anchor())
 
     def _jump_to_page(self) -> None:
         if hasattr(self, "page_input"):

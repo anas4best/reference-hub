@@ -178,6 +178,69 @@ def test_page_render_cache_evicts_least_recently_used_within_memory_limit():
     assert not cache.contains(keys[0]) and cache.bytes_used == 400
 
 
+def test_page_rotation_controls_persist_and_rotate_without_rerendering(
+    tmp_path, monkeypatch, qapp
+):
+    document = CountingFakeDocument()
+    window, _, _, reference_id, _ = make_reader(tmp_path, monkeypatch, qapp, document)
+    label = window._reader_image
+    initial_size = label.page_display_size()
+    initial_render_count = len(document.render_calls)
+
+    window._page_rotation_buttons["right"].click()
+    qapp.processEvents()
+    assert window.database.page_rotation(reference_id, 1) == 90
+    assert label._page_rotation == 90
+    assert label.page_display_size().width() == initial_size.height()
+    assert label.page_display_size().height() == initial_size.width()
+    assert len(document.render_calls) == initial_render_count
+
+    window._page_rotation_buttons["right"].click()
+    window._page_rotation_buttons["right"].click()
+    assert window.database.page_rotation(reference_id, 1) == 270
+    window._page_rotation_buttons["right"].click()
+    assert window.database.page_rotation(reference_id, 1) == 0
+    window._page_rotation_buttons["left"].click()
+    assert window.database.page_rotation(reference_id, 1) == 270
+
+    window._set_page(2)
+    wait_for_render(window, qapp, 2)
+    assert label._page_rotation == 0
+    window._set_page(1)
+    wait_for_render(window, qapp, 1)
+    assert label._page_rotation == 270
+    assert window.zoom_percent == 100
+
+    window._enter_fullscreen()
+    qapp.processEvents()
+    assert window._fullscreen_control.isVisible()
+    window._fullscreen_rotation_buttons["right"].click()
+    qapp.processEvents()
+    assert window.database.page_rotation(reference_id, 1) == 0
+    assert label._page_rotation == 0
+    assert window.active_page == 1 and window.zoom_percent == 100
+    window._fullscreen_rotation_buttons["left"].click()
+    qapp.processEvents()
+    assert window.database.page_rotation(reference_id, 1) == 270
+    window._exit_fullscreen()
+    window.close()
+    window._render_pool.waitForDone(5000)
+
+    reopened = main_window.MainWindow()
+    reopened.show()
+    reopened.active_reference = reopened.database.get_reference(reference_id)
+    reopened.active_document = SmallFakeDocument()
+    reopened.page_total = reopened.active_document.page_count
+    reopened.active_page = 1
+    reopened.current_page = "reader"
+    reopened._show_page()
+    wait_for_render(reopened, qapp, 1)
+    assert reopened._reader_image._page_rotation == 270
+    assert reopened.database.page_rotation(reference_id, 1) == 270
+    reopened.close()
+    reopened._render_pool.waitForDone(5000)
+
+
 def test_rapid_page_changes_keep_previous_image_and_discard_stale_display(tmp_path, monkeypatch, qapp):
     document = CountingFakeDocument(render_delay=0.08)
     window, _, _, _, _ = make_reader(tmp_path, monkeypatch, qapp, document)

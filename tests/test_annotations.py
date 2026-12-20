@@ -8,8 +8,8 @@ from types import SimpleNamespace
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 import pytest
-from PySide6.QtCore import QEvent, QEventLoop, QPointF, QTimer, Qt
-from PySide6.QtGui import QColor, QImage, QMouseEvent, QPixmap
+from PySide6.QtCore import QEvent, QEventLoop, QPointF, QRect, QRectF, QTimer, Qt
+from PySide6.QtGui import QColor, QImage, QMouseEvent, QPainter, QPixmap
 from PySide6.QtWidgets import QApplication
 
 from reference_hub.database import LibraryDatabase
@@ -377,6 +377,48 @@ def test_page_widget_selects_word_boxes_and_maps_annotations_at_zoom(annotation_
     mapped_150 = label._page_rect_to_widget(rects[0])
     assert mapped_150.x() == pytest.approx(150)
     assert mapped_150.width() == pytest.approx(165)
+    label.close()
+
+
+@pytest.mark.parametrize(
+    ("rotation", "expected_point", "expected_size"),
+    [
+        (0, (2, 3), (20, 10)),
+        (90, (7, 2), (10, 20)),
+        (180, (18, 7), (20, 10)),
+        (270, (3, 18), (10, 20)),
+    ],
+)
+def test_page_rotation_keeps_annotation_coordinates_aligned(
+    annotation_qapp, rotation, expected_point, expected_size
+) -> None:
+    label = AnnotationPageLabel()
+    image = QImage(20, 10, QImage.Format.Format_RGB32)
+    image.fill(QColor("white"))
+    painter = QPainter(image)
+    painter.fillRect(QRect(0, 0, 5, 5), QColor("red"))
+    painter.end()
+    label.setPixmap(QPixmap.fromImage(image))
+    label.set_page_geometry(PageTextGeometry(20, 10, ()))
+    label.set_page_rotation(rotation)
+    label.setFixedSize(label.page_display_size())
+
+    assert (label.width(), label.height()) == expected_size
+    mapped = label._page_point_to_widget((2, 3))
+    assert (mapped.x(), mapped.y()) == pytest.approx(expected_point)
+    assert label._pixel_point_to_page(mapped) == pytest.approx((2, 3))
+    tile_rect = label._base_display_rect_to_widget(QRectF(1, 2, 4, 3))
+    base_visible = label.widget_rect_to_base_display(tile_rect)
+    assert (base_visible.x(), base_visible.y(), base_visible.width(), base_visible.height()) == pytest.approx(
+        (1, 2, 4, 3)
+    )
+
+    if rotation:
+        target = QImage(label.size(), QImage.Format.Format_RGB32)
+        target.fill(QColor("white"))
+        label.render(target)
+        # The source's red upper-left patch follows the page through rotation.
+        assert target.pixelColor(round(mapped.x()), round(mapped.y())).red() > 200
     label.close()
 
 
